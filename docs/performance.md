@@ -42,6 +42,9 @@ general exponent nor an arbitrary curve is silently approximated.
 [Baseline CSV](../bench/baseline.csv) · [Optimized CSV](../bench/optimized.csv) ·
 [Benchmark source](../bench/color.zig)
 
+For the local Quadro T1000 CUDA-driver result, see the
+[T1000 color lookup benchmark](t1000-color-benchmark.md).
+
 ## Reproduce
 
 Run from the root with Zig 0.16.0 on an otherwise idle system. Example
