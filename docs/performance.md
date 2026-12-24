@@ -126,6 +126,26 @@ ReleaseSafe tests compare each output pixel to scalar sampling for gamma 0.45,
 2.2 and 4.7 and a nonuniform four-point curve, including masks, reversal,
 padding, random values and palette-boundary inputs.
 
+## Log-depth vectorization follow-up
+
+The scalar log-depth path was replaced with a vector `log1p` calculation,
+including the rounding correction needed when `1 + x` rounds back to 1. Lanes
+near palette-index boundaries are recomputed by the scalar reference. Extremely
+wide ranges use a difference of logs when the relative range overflows.
+
+Two baseline/candidate pairs ran in alternating order on the Intel Core
+i7-10850H, CPUs 0–5 pinned, Zig 0.17.1, ReleaseFast. Each benchmark row is the
+median of 21 samples; the values below average the two run medians:
+
+| 1080p log-depth render | Baseline | Vector path | Speedup | Checksum |
+|---|---:|---:|---:|---|
+| Serial | 38.43 ms | 28.08 ms | 1.37× | `b6db439df92bd42e` (same) |
+| Six-task | 6.79 ms | 6.84 ms | — | `b6db439df92bd42e` (same) |
+
+ReleaseSafe tests compare vector log output exactly with scalar sampling for
+normal, narrow and extremely wide ranges, including masks, reversal, invalid
+values and scalar tails.
+
 ## Editor integration
 
 1. Validate and fit once. Keep the input, mask, palette, custom control points
