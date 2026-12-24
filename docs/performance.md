@@ -146,6 +146,27 @@ ReleaseSafe tests compare vector log output exactly with scalar sampling for
 normal, narrow and extremely wide ranges, including masks, reversal, invalid
 values and scalar tails.
 
+## Gamma `f32` vectorization follow-up
+
+General gamma now evaluates `log` and `exp` in wider `f32` SIMD vectors. Values
+within 0.01 palette-index units of a lookup boundary are recomputed with the
+scalar reference. The rest of the transfer pipeline and lookup index remain
+`f64`.
+
+Four baseline/candidate pairs ran in alternating order on the Intel Core
+i7-10850H, CPUs 0–5 pinned, Zig 0.17.1, ReleaseFast. Each benchmark row is the
+median of 21 samples; values below average the four run medians:
+
+| 1080p gamma 2.2 render | Baseline | `f32` vector path | Speedup | Checksum |
+|---|---:|---:|---:|---|
+| Serial | 56.28 ms | 45.33 ms | 1.24× | `5f99a7582a262e4c` (same) |
+| Six-task | 10.39 ms | 8.42 ms | 1.23× | `5f99a7582a262e4c` (same) |
+
+ReleaseSafe tests compare gamma 2.2 exactly at every palette transition and at
+the adjacent `f32` values, in both normal and reversed output. Existing tests
+also compare gamma 0.45, 2.2 and 4.7 across random values, masks and invalid
+samples.
+
 ## Editor integration
 
 1. Validate and fit once. Keep the input, mask, palette, custom control points
