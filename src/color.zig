@@ -205,7 +205,7 @@ const Render = struct {
     // Preserve the reference f64 division and rounding at lookup boundaries.
     // Replace invalid lanes before conversion to integer, then restore their RGBA.
     fn vectorRow(self: *const Render, comptime mode: Mode, src: []const f32, dst: []Pixel, mask: ?[]const u8, log_span: f64, finite_log_delta: bool) usize {
-        const n = std.simd.suggestVectorLength(f64) orelse return 0;
+        const n = std.simd.suggestVectorLength(if (mode == .gamma) f32 else f64) orelse return 0;
         const V = @Vector(n, f64);
         const F = @Vector(n, f32);
         const m = self.mapping;
@@ -227,7 +227,11 @@ const Render = struct {
             const t = switch (mode) {
                 .linear => u,
                 .square => u * u,
-                .gamma => @exp(@log(u) * @as(V, @splat(m.transfer.gamma))),
+                .gamma => blk: {
+                    const uf: F = @floatCast(u);
+                    const gamma: F = @splat(@floatCast(m.transfer.gamma));
+                    break :blk @as(V, @floatCast(@exp(@log(uf) * gamma)));
+                },
                 .log => blk: {
                     const delta = (d - a) / a;
                     const one_plus = one + delta;
@@ -277,7 +281,8 @@ const Render = struct {
                     const nearest = @round(shifted);
                     // Vector libm and scalar arithmetic can differ by a few ulps.
                     // Re-evaluate only lanes close enough to affect palette rounding.
-                    if (valid[lane] and @abs(shifted - nearest) < 1e-8) {
+                    const tolerance = if (mode == .gamma) 0.01 else 1e-8;
+                    if (valid[lane] and @abs(shifted - nearest) < tolerance) {
                         const depth = @as(f64, @floatCast(z[lane]));
                         pixel = self.palette.sample(m, depth);
                     }
@@ -444,6 +449,31 @@ test "vector log transfer matches scalar sampling for narrow and extreme ranges"
             try std.testing.expectEqual(expected, actual);
         }
     };
+}
+
+test "f32 gamma vector matches scalar at and around every palette boundary" {
+    const boundaries = 4095;
+    const values_per_boundary = 3;
+    const depth_count = boundaries * values_per_boundary;
+    var depth_values: [depth_count]f32 = undefined;
+    for (0..boundaries) |i| {
+        const output: f64 = (@as(f64, @floatFromInt(i)) + 0.5) / 4095;
+        const u = std.math.pow(f64, output, 1.0 / 2.2);
+        const center: f32 = @floatCast(1 + 8 * u);
+        const first = i * values_per_boundary;
+        depth_values[first] = std.math.nextAfter(f32, center, -std.math.inf(f32));
+        depth_values[first + 1] = center;
+        depth_values[first + 2] = std.math.nextAfter(f32, center, std.math.inf(f32));
+    }
+    const depth = Depth{ .data = &depth_values, .width = depth_count, .height = 1, .stride = depth_count };
+    var pixels: [depth_count]Pixel = undefined;
+    const target = Target{ .data = &pixels, .width = depth_count, .height = 1, .stride = depth_count };
+    const palette = Palette.init(.inlet);
+    for ([_]bool{ false, true }) |reverse| {
+        const m = Mapping{ .near = 1, .far = 9, .transfer = .{ .gamma = 2.2 }, .reverse = reverse };
+        try renderInto(depth, null, target, m, &palette);
+        for (pixels, depth_values) |actual, z| try std.testing.expectEqual(palette.sample(m, z), actual);
+    }
 }
 
 test "parallel slices join before return and respect pitched rows" {
