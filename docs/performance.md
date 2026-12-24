@@ -101,6 +101,28 @@ palette bytes or fitted bounds. All 34 optimized rows matched the corresponding
   map and legend files matched their preceding SHA-256 hashes in ReleaseSafe.
   Maximum observed channel difference on those images was zero.
 
+## General transfer vectorization follow-up
+
+On 2026-12-24, vector paths were added for general gamma and piecewise custom
+curves. Gamma evaluates `exp(log(u) * gamma)` over target-sized vectors.
+Custom curves evaluate every segment with vector comparisons and select the
+active interpolation. Lanes within `1e-8` of a palette-index rounding boundary
+are recomputed with `Palette.sample` to preserve byte output.
+
+Two baseline/candidate pairs ran in alternating order on an Intel Core
+i7-10850H, CPUs 0–5 pinned, Zig 0.17.1, ReleaseFast. Each CSV median is over
+21 samples. The baseline values average both runs; the vector values are from
+a final pinned run after the rounding-boundary fallback was corrected:
+
+| 1080p dense transfer | Baseline | Vector path | Speedup | Checksum |
+|---|---:|---:|---:|---|
+| Gamma 2.2 | 93.61 ms | 57.11 ms | 1.64× | `5f99a7582a262e4c` (same) |
+| Four-point curve | 27.55 ms | 14.64 ms | 1.88× | `e9e4cff88bc31fe5` (same) |
+
+ReleaseSafe tests compare each output pixel to scalar sampling for gamma 0.45,
+2.2 and 4.7 and a nonuniform four-point curve, including masks, reversal,
+padding, random values and palette-boundary inputs.
+
 ## Editor integration
 
 1. Validate and fit once. Keep the input, mask, palette, custom control points

@@ -167,11 +167,11 @@ const Render = struct {
         if (self.depth.width == 0) return;
         const mode: Mode = if (self.mapping.constant) .scalar else switch (self.mapping.transfer) {
             .linear => .linear,
-            .gamma => |g| if (g == 2) .square else if (g == 1) .linear else .scalar,
+            .gamma => |g| if (g == 2) .square else if (g == 1) .linear else .gamma,
             .inverse_depth => .inverse,
             .log_depth => .log,
             .equalized => |cdf| if (cdf.first == cdf.counts[Cdf.size - 1]) .linear else .cdf,
-            else => .scalar,
+            .custom => .curve,
         };
         const m = self.mapping;
         const log_span = if (mode == .log) curves.logRatio(m.far, m.near) else 0;
@@ -199,7 +199,7 @@ const Render = struct {
         }
     }
 
-    const Mode = enum { scalar, linear, square, inverse, log, cdf };
+    const Mode = enum { scalar, linear, square, gamma, inverse, log, curve, cdf };
 
     // Preserve the reference f64 division and rounding at lookup boundaries.
     // Replace invalid lanes before conversion to integer, then restore their RGBA.
@@ -226,7 +226,22 @@ const Render = struct {
             const t = switch (mode) {
                 .linear => u,
                 .square => u * u,
+                .gamma => @exp(@log(u) * @as(V, @splat(m.transfer.gamma))),
                 .inverse => @min(one, ((d - a) / d) / ((b - a) / b)),
+                .curve => blk: {
+                    const points = m.transfer.custom;
+                    var result: V = @splat(0);
+                    for (points[1..], points[0 .. points.len - 1]) |right, left| {
+                        const x0: V = @splat(left.x);
+                        const x1: V = @splat(right.x);
+                        const y0: V = @splat(left.y);
+                        const y1: V = @splat(right.y);
+                        const active = (u >= x0) & (u <= x1);
+                        const value = y0 + (y1 - y0) * ((u - x0) / (x1 - x0));
+                        result = @select(f64, active, value, result);
+                    }
+                    break :blk result;
+                },
                 .cdf => blk: {
                     const histogram = m.transfer.equalized;
                     const bins: @Vector(n, i32) = @intFromFloat(@min(u * @as(V, @splat(Cdf.size)), @as(V, @splat(Cdf.size - 1))));
@@ -241,8 +256,23 @@ const Render = struct {
             const v = if (m.reverse) one - t else t;
             const indices: @Vector(n, i32) = @intFromFloat(v * @as(V, @splat(4095)) + @as(V, @splat(0.5)));
             inline for (0..n) |lane| {
-                const rgb = self.palette.table[@intCast(indices[lane])];
-                dst[i + lane] = if (valid[lane]) .{ rgb[0], rgb[1], rgb[2], 255 } else m.invalid;
+                const index = indices[lane];
+                var pixel: Pixel = if (valid[lane]) blk: {
+                    const rgb = self.palette.table[@intCast(index)];
+                    break :blk .{ rgb[0], rgb[1], rgb[2], 255 };
+                } else m.invalid;
+                if (mode == .gamma or mode == .curve) {
+                    const scaled = v[lane] * 4095;
+                    const shifted = scaled + 0.5;
+                    const nearest = @round(shifted);
+                    // Vector libm and scalar arithmetic can differ by a few ulps.
+                    // Re-evaluate only lanes close enough to affect palette rounding.
+                    if (valid[lane] and @abs(shifted - nearest) < 1e-8) {
+                        const depth = @as(f64, @floatCast(z[lane]));
+                        pixel = self.palette.sample(m, depth);
+                    }
+                }
+                dst[i + lane] = pixel;
             }
         }
         return end;
@@ -358,7 +388,14 @@ test "optimized rows match independent scalar sampling across masks, padding and
     for (&palette.table, 0..) |*rgb, i| rgb.* = .{ @truncate(i), @truncate(i >> 8), 42 };
     var cdf: Cdf = undefined;
     const hist = try equalize(depth, mask, .{ .fixed = .{ .near = 1, .far = 9 } }, &cdf);
-    for ([_]Transfer{ .linear, .{ .gamma = 2 }, .inverse_depth, .log_depth, hist.mapping.transfer }) |curve| {
+    const points = [_]Point{
+        .{ .x = 0, .y = 0 }, .{ .x = 0.13, .y = 0.31 },
+        .{ .x = 0.71, .y = 0.77 }, .{ .x = 1, .y = 1 },
+    };
+    for ([_]Transfer{
+        .linear, .{ .gamma = 2 }, .{ .gamma = 0.45 }, .{ .gamma = 2.2 }, .{ .gamma = 4.7 },
+        .inverse_depth, .log_depth, .{ .custom = &points }, hist.mapping.transfer,
+    }) |curve| {
         for ([_]?Mask{ null, mask }) |selection| {
             for ([_]bool{ false, true }) |reverse| {
                 const m = Mapping{ .near = 1, .far = 9, .transfer = curve, .reverse = reverse, .invalid = .{ 1, 2, 3, 4 } };
