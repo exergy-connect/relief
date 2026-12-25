@@ -282,6 +282,31 @@ thread, i7-10850H, percentile ranges, medians of 8, identical output:
 Compiled to WebAssembly, 16.4 million pixels over 4,000 random ranges matched
 scalar `palette.sample`, half of them on or next to a palette threshold.
 
+### One test for four pixels
+
+The path branched up to three times a pixel. Now depths outside the range are
+clamped in the vector, and one test tells whether all four pixels are valid and
+away from a rounding boundary. The equalized and inverse mappings use a comparison
+and a select instead of vector `@min`, as in `range.zig`. Ranges far from zero
+with exact bounds are back on this path: accepting fitted ranges had excluded
+them. Chrome 158, headless, 1920 × 1080, i7-10850H, medians in ms, the two builds
+taking turns:
+
+| Mapping | Before | Now |
+|---|---:|---:|
+| Linear, fitted range | 8.2 | 5.8 |
+| Linear, every fifth pixel masked | 8.1 | 6.6 |
+| Linear, 1000 from zero | 11.2 | 5.9 |
+| Inverse depth | 20.9 | 15.1 |
+| Equalized | 25.2 | 24.2 |
+
+Sending all four pixels to the scalar sampler when one failed the test was simpler,
+but took 16.8 ms instead of 7.5 with the mask. Native speed and output did not
+change.
+
+Exact bounds must include the far one. With only the near bound exact, a far bound
+that rounds badly puts the clamp past the end of the palette.
+
 ## Editor integration
 
 1. Validate and fit once. Keep the input, mask, palette, custom control points
