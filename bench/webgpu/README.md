@@ -1,8 +1,9 @@
 # WebGPU depth-render prototype
 
 This browser benchmark compares relief's WASM CPU renderer with a WebGPU
-compute shader and a canvas presentation pass. It uses deterministic synthetic
-`f32` depths in `[1, 9]`, the Inlet palette, and a fixed `[1, 9]` linear map.
+fragment shader that colors the depths as it draws them. It uses deterministic
+synthetic `f32` depths in `[1, 9]`, the Inlet palette, and a fixed `[1, 9]`
+linear map.
 The shader computes palette indices with integer arithmetic so its output
 matches relief's `f64` CPU mapping exactly for this input domain.
 
@@ -80,18 +81,25 @@ and a Quadro T1000, not yet with a visible window.
 
 - The CPU sample times relief's synchronous WASM `renderInto` call and
   `putImageData` canvas upload.
-- Each WebGPU sample includes depth upload, compute dispatch, the canvas render
-  pass when “Draw to canvas” is enabled, and `queue.onSubmittedWorkDone()`.
+- Each WebGPU sample includes depth upload, one draw, and
+  `queue.onSubmittedWorkDone()`. The draw goes to the canvas, or to an offscreen
+  texture when “Draw to canvas” is unchecked.
+- “Same depths” samples leave out the upload: the cost of a redraw when only the
+  palette or range changes.
 - The palette, device, pipelines, and buffers are initialized outside timed
   samples. Output readback is also outside the timing.
 - Three warmups precede 21 samples. The page reports median and p95.
 - Before timing, it reads one GPU output and checks every packed pixel against
   the CPU output. A mismatch stops the benchmark.
 
-The output stays in a GPU storage buffer and is drawn directly to the canvas;
-the normal timed path does not read it back. `putImageData` and WebGPU queue
-completion do not guarantee that the compositor has presented the frame.
-Uncheck “Draw to canvas” to measure upload plus compute without presentation,
+The shader reads the depths and the palette from storage buffers and writes the
+colors straight to its target; the timed path does not read them back.
+`putImageData` and WebGPU queue completion do not guarantee that the compositor
+has presented the frame. An earlier version colored the pixels in a compute pass
+and drew them in a second pass. At 4K it needed a 33 MB color buffer, took 3 to
+4 ms longer on an Intel Gen9 GPU and equally long on a Quadro T1000.
+
+Uncheck “Draw to canvas” to measure upload plus drawing without presentation,
 which is useful for headless SwiftShader runs. The one correctness readback
 copies the full frame, so start with 1080p on a device with limited memory.
 
