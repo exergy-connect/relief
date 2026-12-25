@@ -10,7 +10,10 @@
     main { display: grid; gap: 1rem; }
     .controls { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; }
     canvas { display: block; width: 100%; height: auto; background: #111; }
-    pre { overflow-wrap: anywhere; white-space: pre-wrap; }
+    table { border-collapse: collapse; font-variant-numeric: tabular-nums; }
+    th, td { padding: .25rem .6rem; text-align: right; border-bottom: 1px solid #8884; }
+    th:first-child, td:first-child { text-align: left; }
+    .wide { overflow-x: auto; }
     button, select { font: inherit; padding: .45rem .7rem; }
   </style>
 </head>
@@ -21,12 +24,17 @@
     <div class="controls">
       <label for="size">Frame</label>
       <select id="size">
-        <option value="1080">1920 × 1080</option>
+        <option value="1080p">1920 × 1080</option>
         <option value="4k">3840 × 2160</option>
       </select>
       <button id="run" disabled>Run benchmark</button>
     </div>
-    <pre id="results"></pre>
+    <div class="wide">
+      <table id="results" hidden>
+        <thead><tr><th>Case</th><th>Median, ms</th><th>Baseline</th><th>Change</th><th>p95</th><th>Checksum</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
     <canvas id="canvas" hidden></canvas>
   </main>
   <script type="module" src="./main.js"></script>
