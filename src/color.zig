@@ -219,14 +219,15 @@ const Render = struct {
     // 4095 e |near| / span, and rounding the span, the subtraction, the
     // division, the reversal and the product by about 4095 e each. With |near|
     // at most 8 spans that is 13 * 4095 e = 0.0032, less than half the margin.
-    // Null for other mappings: they keep the general path.
+    // Bounds that are exact in f32 may be anywhere. Null for other mappings:
+    // they keep the general path.
     fn linearWasmRow(self: *const Render, src: []const f32, dst: []Pixel, mask: ?[]const u8) ?usize {
         const n = std.simd.suggestVectorLength(f32) orelse return null;
         const m = self.mapping;
         const near: f32 = @floatCast(m.near);
         const far: f32 = @floatCast(m.far);
         const span: f32 = @floatCast(m.far - m.near);
-        if (!std.math.isFinite(span) or span < std.math.floatMin(f32) or !(@abs(near) <= 8 * span)) return null;
+        if (!std.math.isFinite(span) or span < std.math.floatMin(f32) or !((near == m.near and far == m.far) or @abs(near) <= 8 * span)) return null;
 
         const F = @Vector(n, f32);
         const I = @Vector(n, i32);
@@ -245,27 +246,23 @@ const Render = struct {
                 const bytes: @Vector(n, u8) = flags[i..][0..n].*;
                 valid = valid & (bytes != @as(@Vector(n, u8), @splat(0)));
             }
-            const in_range = valid & (z >= near_v) & (z <= @as(F, @splat(far)));
-            const safe_z = @select(f32, in_range, z, near_v);
-            const u = (safe_z - near_v) / span_v;
-            const v = if (m.reverse) one - u else u;
-            const rounded = v * scale + half;
-            const indices: I = @intFromFloat(rounded);
-            inline for (0..n) |lane| {
-                if (!valid[lane]) {
-                    dst[i + lane] = m.invalid;
-                } else if (!in_range[lane]) {
-                    dst[i + lane] = self.palette.sample(m, @floatCast(z[lane]));
-                } else {
-                    const scaled = v[lane] * 4095;
-                    const distance = @abs((scaled - @floor(scaled)) - 0.5);
-                    if (distance <= safe_margin) {
-                        dst[i + lane] = self.palette.sample(m, @floatCast(z[lane]));
-                    } else {
-                        const rgb = self.palette.table[@intCast(indices[lane])];
-                        dst[i + lane] = .{ rgb[0], rgb[1], rgb[2], 255 };
-                    }
+            const far_v: F = @splat(far);
+            const above = @select(f32, z > near_v, z, near_v);
+            const d = @select(f32, above < far_v, above, far_v);
+            const u = (d - near_v) / span_v;
+            const v = (if (m.reverse) one - u else u) * scale;
+            const indices: I = @intFromFloat(v + half);
+            const sure = valid & (@abs(v - @floor(v) - half) > @as(F, @splat(safe_margin)));
+            if (@reduce(.And, sure)) {
+                inline for (0..n) |lane| {
+                    const rgb = self.palette.table[@intCast(indices[lane])];
+                    dst[i + lane] = .{ rgb[0], rgb[1], rgb[2], 255 };
                 }
+            } else inline for (0..n) |lane| {
+                dst[i + lane] = if (sure[lane]) blk: {
+                    const rgb = self.palette.table[@intCast(indices[lane])];
+                    break :blk .{ rgb[0], rgb[1], rgb[2], 255 };
+                } else if (valid[lane]) self.palette.sample(m, @floatCast(z[lane])) else m.invalid;
             }
         }
         return end;
@@ -313,7 +310,10 @@ const Render = struct {
                         @log(d) - @log(a);
                     break :blk numerator / @as(V, @splat(log_span));
                 },
-                .inverse => @min(one, ((d - a) / d) / ((b - a) / b)),
+                .inverse => blk: {
+                    const q = ((d - a) / d) / ((b - a) / b);
+                    break :blk @select(f64, q < one, q, one);
+                },
                 .curve => blk: {
                     const points = m.transfer.custom;
                     var result: V = @splat(0);
@@ -330,7 +330,9 @@ const Render = struct {
                 },
                 .cdf => blk: {
                     const histogram = m.transfer.equalized;
-                    const bins: @Vector(n, i32) = @intFromFloat(@min(u * @as(V, @splat(Cdf.size)), @as(V, @splat(Cdf.size - 1))));
+                    const top: V = @splat(Cdf.size - 1);
+                    const place = u * @as(V, @splat(Cdf.size));
+                    const bins: @Vector(n, i32) = @intFromFloat(@select(f64, place < top, place, top));
                     var ranks: V = undefined;
                     inline for (0..n) |lane| {
                         ranks[lane] = @floatFromInt(histogram.counts[@intCast(bins[lane])] -| histogram.first);

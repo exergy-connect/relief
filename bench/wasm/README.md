@@ -42,7 +42,7 @@ a hundred pixels then fall outside, and the bounds are rarely exact in `f32`.
 | Linear, fixed range | Neighboring pixels with similar colors |
 | Linear | A fitted range, the common case |
 | Linear, reversed / masked | Those options; the mask leaves out every fifth pixel |
-| Linear, 1000 from zero | A range far from zero, which `linearWasmRow` leaves to the general path |
+| Linear, 1000 from zero | A range far from zero, with bounds that happen to be exact in `f32` |
 | Gamma to Equalized | The other transfer functions |
 | Finding the range | `fitWithTransfer` with percentiles, no coloring |
 
@@ -59,36 +59,39 @@ the next one, the range's ends and exceptional values, with and without a mask.
 
 ## Results
 
-Zig 0.17.1, Intel Core i7-10850H, relief at `a96f373`, median milliseconds:
+Zig 0.17.1, Intel Core i7-10850H, median milliseconds. "Before" is relief at
+`a96f373`, which took turns with the current build:
 
-| Case | Chrome 158, 1080p | Node 24, 1080p | Node 24, 4K |
-|---|---:|---:|---:|
-| Linear, fixed range, noise | 8.3 | 8.2 | 33.5 |
-| Linear, fixed range | 8.1 | 8.3 | 34.3 |
-| Linear | 8.4 | 8.6 | 34.8 |
-| Linear, reversed | 8.9 | 8.9 | 35.3 |
-| Linear, masked | 7.8 | 8.0 | 32.0 |
-| Linear, 1000 from zero | 11.6 | 11.7 | 47.7 |
-| Gamma 2 | 11.9 | 12.3 | 49.6 |
-| Gamma 2.2 | 70.6 | 71.5 | 286.6 |
-| Inverse depth | 20.5 | 21.1 | 84.9 |
-| Log depth | 48.9 | 49.7 | 202.5 |
-| Custom curve | 34.3 | 35.1 | 140.2 |
-| Equalized | 23.7 | 24.3 | 93.8 |
-| Finding the range | 8.8 | 8.8 | 35.6 |
+| Case | Chrome 158, 1080p, before | Now | Node 24, 1080p, now | Node 24, 4K, now |
+|---|---:|---:|---:|---:|
+| Linear, fixed range, noise | 8.2 | 6.0 | 6.1 | 25.4 |
+| Linear, fixed range | 8.2 | 5.9 | 6.1 | 25.6 |
+| Linear | 8.2 | 5.8 | 6.1 | 27.1 |
+| Linear, reversed | 8.5 | 5.9 | 6.3 | 26.2 |
+| Linear, masked | 8.1 | 6.6 | 6.6 | 27.5 |
+| Linear, 1000 from zero | 11.2 | 5.9 | 6.1 | 25.5 |
+| Gamma 2 | 11.9 | 11.6 | 12.3 | 51.0 |
+| Gamma 2.2 | 74.0 | 74.4 | 71.0 | 287.1 |
+| Inverse depth | 20.9 | 15.1 | 15.2 | 61.7 |
+| Log depth | 50.6 | 51.2 | 50.1 | 214.4 |
+| Custom curve | 35.6 | 36.1 | 35.1 | 141.1 |
+| Equalized | 25.2 | 24.2 | 22.5 | 92.4 |
+| Finding the range | 9.5 | 9.3 | 8.9 | 35.9 |
 
-`putImageData` took 0.7 ms at 1080p in headless Chrome.
+`putImageData` took about 1 ms at 1080p in headless Chrome.
 
 ## WASM SIMD linear path
 
 WebAssembly SIMD has four `f32` lanes and two `f64` lanes. The WASM-only linear
 path estimates four palette indices at once, then uses the exact `f64` sampler
-for values within `0.0078125` of a half-integer palette boundary. It uses the
-general vector path when the near bound is more than 8 spans from zero, because
-rounding it to `f32` could then use up that margin, and preserves the regular clamp, mask, and invalid-depth behavior.
+for values within `0.0078125` of a half-integer palette boundary. One test covers
+four pixels; only when it fails are they looked at one by one. The path takes
+bounds that are exact in `f32`, and others when the near bound is at most 8 spans
+from zero: further away, rounding it could use up the margin. The rest use the
+general vector path. The clamp, mask and invalid-depth behavior are the same.
 
-Chrome 158 headless with SwiftShader on an Intel Core i7-10850H, Zig 0.17.1
-`ReleaseFast`, deterministic depths, and the Inlet palette:
+When the path was added, in Chrome 158 headless with SwiftShader on an Intel Core
+i7-10850H, Zig 0.17.1 `ReleaseFast`, deterministic depths, and the Inlet palette:
 
 | Frame | Existing `f64` SIMD path | Integrated `f32` path | Median change |
 |---|---:|---:|---:|
