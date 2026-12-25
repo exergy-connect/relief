@@ -95,11 +95,16 @@ const max_parallel = 6;
 /// Fit a transfer and its range together so all scans agree on valid samples.
 pub fn fitWithTransfer(depth: color.Depth, mask: ?color.Mask, range: Range, transfer: color.Transfer) !Fit {
     var fitting = try Fitting.init(depth, mask, range, transfer);
-    var part: [1]Fitting.Part = undefined;
-    while (fitting.result == null) {
-        fitting.scan(&part[0], 0, depth.height);
-        try fitting.advance(&part);
+    if (fitting.result) |result| return result;
+    fitting.stats = summarize(fitting.samples, 0, depth.height);
+    if (fitting.stats.count == 0) return error.NoValidSamples;
+    var bounds = [2]f32{ fitting.stats.min, fitting.stats.max };
+    if (range == .percentile and fitting.stats.min != fitting.stats.max) {
+        const p = range.percentile;
+        const last: f64 = @floatFromInt(fitting.stats.count - 1);
+        bounds = try selectPairRadix16(fitting.samples, .{ @intFromFloat(p.low * last), @intFromFloat(p.high * last) });
     }
+    try fitting.finish(bounds);
     return fitting.result.?;
 }
 
@@ -362,6 +367,77 @@ fn countRowsScalar(comptime masked: bool, comptime positive: bool, samples: Samp
             } else if (k & mask == prefix[1]) {
                 hist[1][bin] += 1;
             }
+        }
+    }
+}
+
+fn selectPairRadix16(samples: Samples, ranks: [2]usize) ![2]f32 {
+    // One shared 16-bit table removes a whole image pass. Keep its 256 KiB
+    // wasm32 / 512 KiB 64-bit footprint off caller and worker stacks.
+    const wide_hist = try std.heap.page_allocator.alloc(usize, 65536);
+    defer std.heap.page_allocator.free(wide_hist);
+    @memset(wide_hist, 0);
+    countHigh16(samples, wide_hist);
+
+    var prefix = [2]u32{ 0, 0 };
+    var residual = ranks;
+    for (&prefix, &residual) |*bits, *rank| {
+        for (wide_hist, 0..) |n, bin| {
+            if (rank.* < n) {
+                bits.* = @as(u32, @intCast(bin)) << 16;
+                break;
+            }
+            rank.* -= n;
+        } else unreachable;
+    }
+
+    var selection = Selection{ .residual = residual, .prefix = prefix, .mask = 0xffff0000, .shift = 8 };
+    var hist: Histogram = undefined;
+    while (true) {
+        hist = std.mem.zeroes(Histogram);
+        count(samples, selection, &hist, 0, samples.depth.height);
+        if (selection.narrow(&hist)) return selection.bounds();
+    }
+}
+
+fn countHigh16(samples: Samples, hist: []usize) void {
+    switch (samples.mask != null) {
+        inline else => |masked| switch (samples.positive) {
+            inline else => |positive| countHigh16Rows(masked, positive, samples, hist),
+        },
+    }
+}
+
+fn countHigh16Rows(comptime masked: bool, comptime positive: bool, samples: Samples, hist: []usize) void {
+    const n = std.simd.suggestVectorLength(f32) orelse 1;
+    const F = @Vector(n, f32);
+    const M = @Vector(n, u8);
+    const UInt = @Int(.unsigned, n);
+    const inf: F = @splat(std.math.inf(f32));
+    for (0..samples.depth.height) |y| {
+        const row = samples.depth.row(y);
+        const flags = if (masked) samples.mask.?.row(y) else {};
+        const row_end = row.len - row.len % n;
+        var i: usize = 0;
+        while (i < row_end) : (i += n) {
+            const values: F = row[i..][0..n].*;
+            var valid = @abs(values) < inf;
+            if (positive) valid = valid & (values > @as(F, @splat(0)));
+            if (masked) valid = valid & (@as(M, flags[i..][0..n].*) != @as(M, @splat(0)));
+            var lanes: UInt = @bitCast(valid);
+            while (lanes != 0) {
+                const lane: usize = @intCast(@ctz(lanes));
+                const bin: u16 = @truncate(key(row[i + lane]) >> 16);
+                hist[bin] += 1;
+                lanes &= lanes - 1;
+            }
+        }
+        for (row_end..row.len) |x| {
+            const v = row[x];
+            if (masked and flags[x] == 0) continue;
+            if (!std.math.isFinite(v) or (positive and v <= 0)) continue;
+            const bin: u16 = @truncate(key(v) >> 16);
+            hist[bin] += 1;
         }
     }
 }
