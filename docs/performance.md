@@ -221,7 +221,8 @@ in one pass, then uses the existing 8-bit passes for the remaining bits. This
 replaces two full-image byte passes with one. The shared histogram is heap
 allocated to keep its 256 KiB WASM32 / 512 KiB 64-bit footprint off small
 worker stacks. `Fitting` and `fitParallel` retain their smaller per-part
-histograms.
+histograms. `Fitting` takes the 16-bit pass too when it has a single part and the
+caller sets `wide`.
 
 Two focused baseline/candidate pairs ran in alternating order on the same
 i7-10850H host. Values are average medians; checksums matched exactly.

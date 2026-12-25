@@ -141,6 +141,9 @@ while (fitting.result == null) {
 }
 ```
 
+With a single part, set `fitting.wide` to a `color.Fitting.Wide` before the
+first scan: percentiles then need one scan less.
+
 ## Depth transfers
 
 ![Sailboat with six different transfers and the Inlet palette](docs/transfers.png)
