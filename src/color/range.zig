@@ -295,6 +295,61 @@ fn countRows(comptime masked: bool, comptime positive: bool, samples: Samples, s
     const prefix = selection.prefix;
     const mask = selection.mask;
     const shift = selection.shift;
+    const n = std.simd.suggestVectorLength(f32) orelse 1;
+    if (n == 1) return countRowsScalar(masked, positive, samples, selection, hist, first, last);
+    const F = @Vector(n, f32);
+    const U = @Vector(n, u32);
+    const M = @Vector(n, u8);
+    const UInt = @Int(.unsigned, n);
+    const inf: F = @splat(std.math.inf(f32));
+    const sign_vec: U = @splat(sign);
+    const mask_vec: U = @splat(mask);
+    const prefix0: U = @splat(prefix[0]);
+    const prefix1: U = @splat(prefix[1]);
+    const shared = prefix[0] == prefix[1];
+    for (first..last) |y| {
+        const flags = if (masked) samples.mask.?.row(y) else {};
+        const row = samples.depth.row(y);
+        const row_end = row.len - row.len % n;
+        var i: usize = 0;
+        while (i < row_end) : (i += n) {
+            const values: F = row[i..][0..n].*;
+            const raw: U = @bitCast(values);
+            const canonical = @select(u32, values == @as(F, @splat(0)), @as(U, @splat(0)), raw);
+            const keys = @select(u32, canonical & sign_vec != @as(U, @splat(0)), ~canonical, canonical ^ sign_vec);
+            var valid = @abs(values) < inf;
+            if (positive) valid = valid & (values > @as(F, @splat(0)));
+            if (masked) valid = valid & (@as(M, flags[i..][0..n].*) != @as(M, @splat(0)));
+            var matches = valid & ((keys & mask_vec) == prefix0);
+            if (!shared) matches = matches | (valid & ((keys & mask_vec) == prefix1));
+            var lanes: UInt = @bitCast(matches);
+            while (lanes != 0) {
+                const lane: usize = @intCast(@ctz(lanes));
+                const k = key(row[i + lane]);
+                const bin: u8 = @truncate(k >> shift);
+                if (k & mask == prefix[0]) hist[0][bin] += 1 else if (k & mask == prefix[1]) hist[1][bin] += 1;
+                lanes &= lanes - 1;
+            }
+        }
+        for (row_end..row.len) |x| {
+            const v = row[x];
+            if (masked and flags[x] == 0) continue;
+            if (!std.math.isFinite(v) or (positive and v <= 0)) continue;
+            const k = key(v);
+            const bin: u8 = @truncate(k >> shift);
+            if (k & mask == prefix[0]) {
+                hist[0][bin] += 1;
+            } else if (k & mask == prefix[1]) {
+                hist[1][bin] += 1;
+            }
+        }
+    }
+}
+
+fn countRowsScalar(comptime masked: bool, comptime positive: bool, samples: Samples, selection: Selection, hist: *Histogram, first: usize, last: usize) void {
+    const prefix = selection.prefix;
+    const mask = selection.mask;
+    const shift = selection.shift;
     for (first..last) |y| {
         const flags = if (masked) samples.mask.?.row(y) else {};
         for (samples.depth.row(y), 0..) |v, x| {
