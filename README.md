@@ -200,6 +200,18 @@ Reversal follows the transfer. Call `mapping.validate()` before standalone
 legend sampling through `palette.sample(mapping, depthValue)`.
 The shared [preview](examples/preview.zig) writes `transfer-*.ppm` files.
 
+## Shaded video
+
+`relief.shade.apply` shades a colored picture in place from its depths:
+directional light, and shadows cast along the light up to `reach` pixels. Any
+rectangle shades to the same bytes as the whole frame.
+
+`relief.video.Video` processes depth video with key frames. A key frame fits
+the range, colors and shades everything. Frames in between keep that range and
+redraw only the tiles whose output can change, so each frame matches a full
+render with the same mapping. Keep the target between frames. See
+[the relief-video benchmark](bench/video/README.md).
+
 ## Reconstruction research
 
 **How much detail survives in one image?** A shallow ridge can leave measurable

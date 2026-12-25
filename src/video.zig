@@ -1,0 +1,257 @@
+//! Shaded depth video with key frames.
+//!
+//! A key frame fits the depth range and colors and shades the whole picture.
+//! The frames after it keep that range, which also keeps colors from
+//! flickering, and redraw only the tiles whose output can have changed: tiles
+//! with any changed depth, grown by the normals' one pixel and the reach of
+//! cast shadows. Every frame matches a full render with the same mapping
+//! exactly. A new key frame starts after `key_interval` frames, when too many
+//! tiles would be redrawn, or when too many changed depths fall outside the
+//! range.
+//!
+//! The caller keeps the target between frames: it holds the last picture.
+//! Everything runs on the calling thread with storage allocated in `init`.
+const std = @import("std");
+const color = @import("color.zig");
+const shade = @import("shade.zig");
+
+pub const Options = struct {
+    /// Tile side in pixels.
+    tile: usize = 32,
+    /// Frames from one key frame to the next. 1 makes every frame a key frame.
+    key_interval: u32 = 30,
+    /// Start a key frame when more than this share of tiles would be redrawn.
+    max_redrawn: f32 = 0.6,
+    /// Start a key frame when changed depths outside the range exceed this
+    /// share of all pixels.
+    max_clipped: f32 = 0.02,
+    range: color.Range = .{ .percentile = .{ .low = 0.01, .high = 0.99 } },
+    transfer: color.Transfer = .linear,
+};
+
+pub const Reason = enum { first, interval, redrawn, clipped, none, forced };
+
+pub const Frame = struct {
+    key: bool,
+    reason: Reason,
+    /// Tiles colored and shaded this frame.
+    drawn: usize,
+    tiles: usize,
+};
+
+pub const Video = struct {
+    allocator: std.mem.Allocator,
+    width: usize,
+    height: usize,
+    columns: usize,
+    rows: usize,
+    options: Options,
+    light: shade.Light,
+    palette: *const color.Palette,
+    previous: []f32,
+    changed: []bool,
+    dirty: []bool,
+    mapping: color.Mapping = .{ .near = 0, .far = 1 },
+    since_key: u32 = 0,
+    started: bool = false,
+    force: bool = false,
+
+    pub fn init(allocator: std.mem.Allocator, width: usize, height: usize, palette: *const color.Palette, light: shade.Light, options: Options) !Video {
+        if (width == 0 or height == 0 or options.tile == 0 or options.key_interval == 0) return error.InvalidOptions;
+        try light.validate();
+        const count = try std.math.mul(usize, width, height);
+        const columns = (width + options.tile - 1) / options.tile;
+        const rows = (height + options.tile - 1) / options.tile;
+        const previous = try allocator.alloc(f32, count);
+        errdefer allocator.free(previous);
+        const changed = try allocator.alloc(bool, columns * rows);
+        errdefer allocator.free(changed);
+        const dirty = try allocator.alloc(bool, columns * rows);
+        return .{
+            .allocator = allocator,
+            .width = width,
+            .height = height,
+            .columns = columns,
+            .rows = rows,
+            .options = options,
+            .light = light,
+            .palette = palette,
+            .previous = previous,
+            .changed = changed,
+            .dirty = dirty,
+        };
+    }
+
+    pub fn deinit(self: *Video) void {
+        self.allocator.free(self.previous);
+        self.allocator.free(self.changed);
+        self.allocator.free(self.dirty);
+        self.* = undefined;
+    }
+
+    /// Make the next frame a key frame, for example after a known scene cut.
+    pub fn keyNext(self: *Video) void {
+        self.force = true;
+    }
+
+    /// Process one frame into `target`, which must still hold the last one.
+    pub fn frame(self: *Video, depth: color.Depth, target: color.Target) !Frame {
+        try depth.validate();
+        try target.validate();
+        if (depth.width != self.width or depth.height != self.height or
+            target.width != self.width or target.height != self.height) return error.ShapeMismatch;
+        const tiles = self.columns * self.rows;
+        var reason: Reason = if (!self.started) .first else if (self.force) .forced else if (self.since_key + 1 >= self.options.key_interval) .interval else .none;
+        var drawn: usize = 0;
+        if (reason == .none) {
+            const clipped = self.findChanges(depth);
+            const total: f32 = @floatFromInt(self.width * self.height);
+            if (@as(f32, @floatFromInt(clipped)) > self.options.max_clipped * total) {
+                reason = .clipped;
+            } else {
+                drawn = self.grow();
+                if (@as(f32, @floatFromInt(drawn)) > self.options.max_redrawn * @as(f32, @floatFromInt(tiles))) reason = .redrawn;
+            }
+        }
+        if (reason != .none) {
+            const fit = try color.fitWithTransfer(depth, null, self.options.range, self.options.transfer);
+            self.mapping = fit.mapping;
+            try color.renderInto(depth, null, target, self.mapping, self.palette);
+            try shade.apply(depth, target, self.light, .{ .x = 0, .y = 0, .width = self.width, .height = self.height });
+            for (0..self.height) |y| @memcpy(self.previous[y * self.width ..][0..self.width], depth.row(y));
+            self.started = true;
+            self.force = false;
+            self.since_key = 0;
+            return .{ .key = true, .reason = reason, .drawn = tiles, .tiles = tiles };
+        }
+        try self.redraw(depth, target);
+        for (0..self.rows) |ty| for (0..self.columns) |tx| {
+            if (!self.changed[ty * self.columns + tx]) continue;
+            const r = self.tileRect(tx, ty);
+            for (r.y..r.y + r.height) |y| @memcpy(self.previous[y * self.width + r.x ..][0..r.width], depth.row(y)[r.x..][0..r.width]);
+        };
+        self.since_key += 1;
+        return .{ .key = false, .reason = .none, .drawn = drawn, .tiles = tiles };
+    }
+
+    fn tileRect(self: *const Video, tx: usize, ty: usize) color.Rect {
+        const t = self.options.tile;
+        return .{ .x = tx * t, .y = ty * t, .width = @min(t, self.width - tx * t), .height = @min(t, self.height - ty * t) };
+    }
+
+    /// Mark tiles whose depths differ bit for bit from the last frame. Returns
+    /// how many changed depths fall outside the current range.
+    fn findChanges(self: *Video, depth: color.Depth) usize {
+        var clipped: usize = 0;
+        const near: f32 = @floatCast(self.mapping.near);
+        const far: f32 = @floatCast(self.mapping.far);
+        for (0..self.rows) |ty| for (0..self.columns) |tx| {
+            const r = self.tileRect(tx, ty);
+            var any = false;
+            for (r.y..r.y + r.height) |y| {
+                const now = depth.row(y)[r.x..][0..r.width];
+                const before = self.previous[y * self.width + r.x ..][0..r.width];
+                if (std.mem.eql(u8, std.mem.sliceAsBytes(now), std.mem.sliceAsBytes(before))) continue;
+                any = true;
+                for (now, before) |a, b| {
+                    if (@as(u32, @bitCast(a)) != @as(u32, @bitCast(b)) and !(a >= near and a <= far)) clipped += 1;
+                }
+            }
+            self.changed[ty * self.columns + tx] = any;
+        };
+        return clipped;
+    }
+
+    /// Grow changed tiles by the shading's spread. Returns the dirty count.
+    fn grow(self: *Video) usize {
+        @memset(self.dirty, false);
+        const s = self.light.spread();
+        const t = self.options.tile;
+        var count: usize = 0;
+        for (0..self.rows) |ty| for (0..self.columns) |tx| {
+            if (!self.changed[ty * self.columns + tx]) continue;
+            const r = self.tileRect(tx, ty);
+            const x0 = (r.x -| s.left) / t;
+            const x1 = @min(self.columns - 1, (r.x + r.width - 1 + s.right) / t);
+            const y0 = (r.y -| s.up) / t;
+            const y1 = @min(self.rows - 1, (r.y + r.height - 1 + s.down) / t);
+            for (y0..y1 + 1) |y| for (x0..x1 + 1) |x| {
+                const i = y * self.columns + x;
+                count += @intFromBool(!self.dirty[i]);
+                self.dirty[i] = true;
+            };
+        };
+        return count;
+    }
+
+    /// Color and shade dirty tiles, joining neighbors in a row into one rectangle.
+    fn redraw(self: *Video, depth: color.Depth, target: color.Target) !void {
+        const t = self.options.tile;
+        for (0..self.rows) |ty| {
+            var tx: usize = 0;
+            while (tx < self.columns) {
+                if (!self.dirty[ty * self.columns + tx]) {
+                    tx += 1;
+                    continue;
+                }
+                const first = tx;
+                while (tx < self.columns and self.dirty[ty * self.columns + tx]) tx += 1;
+                const top = self.tileRect(first, ty);
+                const r = color.Rect{ .x = first * t, .y = top.y, .width = @min(self.width, tx * t) - first * t, .height = top.height };
+                try color.renderInto(try depth.subview(r), null, try target.subview(r), self.mapping, self.palette);
+                try shade.apply(depth, target, self.light, r);
+            }
+        }
+    }
+};
+
+test "every frame matches a full render with the same mapping" {
+    const t = std.testing;
+    const w = 192;
+    const h = 96;
+    const alloc = t.allocator;
+    var depths: [w * h]f32 = undefined;
+    var got: [w * h]color.Pixel = undefined;
+    var want: [w * h]color.Pixel = undefined;
+    const palette = color.Palette.init(.inlet);
+    const light = shade.Light{ .scale = 6, .reach = 20 };
+    var video = try Video.init(alloc, w, h, &palette, light, .{ .tile = 16, .key_interval = 8, .max_clipped = 0.05 });
+    defer video.deinit();
+    const target = color.Target{ .data = &got, .width = w, .height = h, .stride = w };
+    const check = color.Target{ .data = &want, .width = w, .height = h, .stride = w };
+    var keys: usize = 0;
+    var partial: usize = 0;
+    for (0..20) |f| {
+        const cx: f32 = @floatFromInt(10 + 4 * f);
+        for (&depths, 0..) |*d, i| {
+            const x: f32 = @floatFromInt(i % w);
+            const y: f32 = @floatFromInt(i / w);
+            const r2 = ((x - cx) * (x - cx) + (y - 30) * (y - 30)) / 64;
+            d.* = 5 + @sin(x / 5) * @cos(y / 7) - if (r2 < 1) 2 * @sqrt(1 - r2) else 0;
+        }
+        const depth = color.Depth{ .data = &depths, .width = w, .height = h, .stride = w };
+        const info = try video.frame(depth, target);
+        if (info.key) keys += 1 else if (info.drawn < info.tiles) partial += 1;
+        try color.renderInto(depth, null, check, video.mapping, &palette);
+        try shade.apply(depth, check, light, .{ .x = 0, .y = 0, .width = w, .height = h });
+        try t.expectEqualSlices(u8, std.mem.sliceAsBytes(&want), std.mem.sliceAsBytes(&got));
+    }
+    try t.expectEqual(3, keys);
+    try t.expect(partial > 10);
+}
+
+test "an unchanged frame redraws nothing" {
+    const t = std.testing;
+    var depths: [64]f32 = undefined;
+    for (&depths, 0..) |*d, i| d.* = @floatFromInt(1 + i % 4);
+    var pixels: [64]color.Pixel = undefined;
+    const palette = color.Palette.init(.grayscale);
+    var video = try Video.init(t.allocator, 8, 8, &palette, .{}, .{ .tile = 4 });
+    defer video.deinit();
+    const depth = color.Depth{ .data = &depths, .width = 8, .height = 8, .stride = 8 };
+    const target = color.Target{ .data = &pixels, .width = 8, .height = 8, .stride = 8 };
+    try t.expect((try video.frame(depth, target)).key);
+    const second = try video.frame(depth, target);
+    try t.expect(!second.key);
+    try t.expectEqual(0, second.drawn);
+}
