@@ -167,6 +167,34 @@ the adjacent `f32` values, in both normal and reversed output. Existing tests
 also compare gamma 0.45, 2.2 and 4.7 across random values, masks and invalid
 samples.
 
+## Parallel percentile fitting follow-up
+
+On 2026-12-24, fitting gained `fitParallel`. Each pass scans row stripes into
+private results and merges them before the next pass. The bounds are identical
+to those of `fit`. It uses at most six tasks, the caller included, and stays
+on the caller below 131,072 pixels.
+
+`fit`, `fitParallel` and `Fitting` share one implementation. `Fitting` is for
+hosts with a scheduler of their own: it needs no `std.Io`, and the caller
+provides the 4 KiB each part takes, so small worker stacks suffice.
+
+Measured on the Intel Core i7-10850H, CPUs 0–5 pinned, Zig 0.17.1,
+ReleaseFast, with the warmed 21-sample color benchmark. Values are the mean of
+two alternating runs' medians, in milliseconds per fit. "Before" is the
+serial fit without this change:
+
+| Input | Before | `fit` | `fitParallel` | Speedup | Checksum |
+|---|---:|---:|---:|---:|---|
+| 1080p dense | 16.64 | 16.69 | 3.47 | 4.8× | `fe50bda35a517f92` (same) |
+| 1080p masked | 22.69 | 23.13 | 4.79 | 4.7× | `8dc95968792ddd8e` (same) |
+| 4K dense | 66.43 | 67.95 | 14.30 | 4.6× | `9074027bc2e868d5` (same) |
+| 4K masked | 93.21 | 93.98 | 19.08 | 4.9× | `79cc20615a486caa` (same) |
+
+The counting loop is compiled once for each combination of mask and sign
+policy. With those tests inside the loop, a dense serial fit was about 20%
+slower. ReleaseSafe tests compare serial, parallel and unevenly divided fits
+for every range kind, with and without a mask.
+
 ## Editor integration
 
 1. Validate and fit once. Keep the input, mask, palette, custom control points
