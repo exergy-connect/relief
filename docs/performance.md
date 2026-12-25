@@ -214,6 +214,25 @@ The gain is clearest for masked inputs. The single-threaded WASI runtime still
 does not benefit from parallel percentile tasks; this change accelerates the
 scan itself.
 
+## 16-bit first radix pass
+
+The serial `fitWithTransfer` selector now counts the shared high 16 key bits
+in one pass, then uses the existing 8-bit passes for the remaining bits. This
+replaces two full-image byte passes with one. The shared histogram is heap
+allocated to keep its 256 KiB WASM32 / 512 KiB 64-bit footprint off small
+worker stacks. `Fitting` and `fitParallel` retain their smaller per-part
+histograms.
+
+Two focused baseline/candidate pairs ran in alternating order on the same
+i7-10850H host. Values are average medians; checksums matched exactly.
+
+| 4K serial percentile fit | Current 8-bit selector | 16-bit first pass | Speedup |
+|---|---:|---:|---:|
+| WASM `simd128`, dense | 122.80 ms | 83.66 ms | 1.47× |
+| WASM `simd128`, masked | 135.65 ms | 100.57 ms | 1.35× |
+| Native CPU, dense | 48.99 ms | 23.35 ms | 2.10× |
+| Native CPU, masked | 56.38 ms | 30.10 ms | 1.87× |
+
 ## Editor integration
 
 1. Validate and fit once. Keep the input, mask, palette, custom control points
