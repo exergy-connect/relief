@@ -120,6 +120,12 @@ pub const Fitting = struct {
     /// Null while the samples' extremes are still unknown.
     selection: ?Selection = null,
     result: ?Fit = null,
+    /// Optional memory, set before the first scan: percentiles then take a
+    /// round less. Every round must be one scan of all rows, with one part.
+    wide: ?*Wide = null,
+
+    /// 256 KiB on 32-bit targets, 512 KiB on 64-bit ones.
+    pub const Wide = [65536]usize;
 
     /// What one scan found. The caller provides the memory, 4 KiB each; it
     /// needs no initial value and can be used again after `advance`.
@@ -144,6 +150,11 @@ pub const Fitting = struct {
     /// Scan the rows from `first` up to `end`; there may be none.
     pub fn scan(self: *const Fitting, part: *Part, first: usize, end: usize) void {
         if (self.selection) |selection| {
+            if (self.wide) |wide| if (selection.mask == 0) {
+                std.debug.assert(first == 0 and end == self.samples.depth.height);
+                @memset(wide, 0);
+                return countHigh16(self.samples, wide);
+            };
             part.histogram = std.mem.zeroes(Histogram);
             count(self.samples, selection, &part.histogram, first, end);
         } else part.stats = summarize(self.samples, first, end);
@@ -152,6 +163,10 @@ pub const Fitting = struct {
     /// Combine the parts of one round of scans. Changes the parts.
     pub fn advance(self: *Fitting, parts: []Part) !void {
         if (self.selection) |*selection| {
+            if (self.wide) |wide| if (selection.mask == 0) {
+                std.debug.assert(parts.len == 1);
+                return selection.narrowWide(wide);
+            };
             const total = &parts[0].histogram;
             for (parts[1..]) |*part| {
                 for (total, &part.histogram) |*sums, *counts| {
@@ -281,6 +296,21 @@ const Selection = struct {
         return false;
     }
 
+    /// Take the first two bytes at once.
+    fn narrowWide(self: *Selection, hist: []const usize) void {
+        for (&self.prefix, &self.residual) |*bits, *rank| {
+            for (hist, 0..) |n, bin| {
+                if (rank.* < n) {
+                    bits.* = @as(u32, @intCast(bin)) << 16;
+                    break;
+                }
+                rank.* -= n;
+            } else unreachable;
+        }
+        self.mask = 0xffff0000;
+        self.shift = 8;
+    }
+
     fn bounds(self: Selection) [2]f32 {
         return .{ value(self.prefix[0]), value(self.prefix[1]) };
     }
@@ -379,19 +409,8 @@ fn selectPairRadix16(samples: Samples, ranks: [2]usize) ![2]f32 {
     @memset(wide_hist, 0);
     countHigh16(samples, wide_hist);
 
-    var prefix = [2]u32{ 0, 0 };
-    var residual = ranks;
-    for (&prefix, &residual) |*bits, *rank| {
-        for (wide_hist, 0..) |n, bin| {
-            if (rank.* < n) {
-                bits.* = @as(u32, @intCast(bin)) << 16;
-                break;
-            }
-            rank.* -= n;
-        } else unreachable;
-    }
-
-    var selection = Selection{ .residual = residual, .prefix = prefix, .mask = 0xffff0000, .shift = 8 };
+    var selection = Selection{ .residual = ranks };
+    selection.narrowWide(wide_hist);
     var hist: Histogram = undefined;
     while (true) {
         hist = std.mem.zeroes(Histogram);
@@ -481,6 +500,8 @@ test "fits do not depend on how the rows are divided" {
         .{ .percentile = .{ .low = 0.5, .high = 0.500001 } },
     };
     var parts: [7]Fitting.Part = undefined;
+    const wide = try t.allocator.create(Fitting.Wide);
+    defer t.allocator.destroy(wide);
     for ([_]?color.Mask{ null, .{ .data = flags, .width = width, .height = height, .stride = stride } }) |mask| {
         for (ranges) |range| for ([_]color.Transfer{ .linear, .log_depth }) |transfer| {
             const expected = try fitWithTransfer(depth, mask, range, transfer);
@@ -491,6 +512,13 @@ test "fits do not depend on how the rows are divided" {
                 const ends = [_]usize{ 0, 1, 40, 40, 90, 200, 299, height };
                 for (&parts, ends[0..7], ends[1..]) |*part, first, end| fitting.scan(part, first, end);
                 try fitting.advance(&parts);
+            }
+            try t.expectEqualDeep(expected, fitting.result.?);
+            fitting = try Fitting.init(depth, mask, range, transfer);
+            fitting.wide = wide;
+            while (fitting.result == null) {
+                fitting.scan(&parts[0], 0, height);
+                try fitting.advance(parts[0..1]);
             }
             try t.expectEqualDeep(expected, fitting.result.?);
         };
