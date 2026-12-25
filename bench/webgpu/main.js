@@ -30,6 +30,7 @@ function view(ptr, type, count) {
 
 function buildResources(width, height) {
     resources?.depth.destroy();
+    resources?.staging.destroy();
     resources?.palette.destroy();
     resources?.params.destroy();
     resources?.target.destroy();
@@ -38,6 +39,8 @@ function buildResources(width, height) {
     const count = width * height;
     const bytes = count * 4;
     const depth = gpu.device.createBuffer({ size: bytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    // Reused for every upload: writeBuffer and a new mapped buffer each time are slower.
+    const staging = gpu.device.createBuffer({ size: bytes, usage: GPUBufferUsage.MAP_WRITE | GPUBufferUsage.COPY_SRC, mappedAtCreation: true });
     const palette = gpu.device.createBuffer({ size: 4096 * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     const params = gpu.device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     // For the correctness check, and for timing without the canvas.
@@ -55,12 +58,23 @@ function buildResources(width, height) {
             { binding: 2, resource: { buffer: params } },
         ],
     });
-    resources = { width, height, count, depth, palette, params, target, readback, group };
+    resources = { width, height, count, depth, staging, stagingReady: Promise.resolve(), palette, params, target, readback, group };
     canvas.width = width;
     canvas.height = height;
     cpuCanvas.width = width;
     cpuCanvas.height = height;
     gpu.device.queue.writeBuffer(params, 0, new Uint32Array([width, height, 0, 0]));
+}
+
+async function uploadDepths(depths) {
+    await resources.stagingReady;
+    new Float32Array(resources.staging.getMappedRange()).set(depths);
+    resources.staging.unmap();
+    const encoder = gpu.device.createCommandEncoder();
+    encoder.copyBufferToBuffer(resources.staging, 0, resources.depth, 0, resources.count * 4);
+    gpu.device.queue.submit([encoder.finish()]);
+    // Resolves when the GPU has finished the copy.
+    resources.stagingReady = resources.staging.mapAsync(GPUMapMode.WRITE);
 }
 
 function submitFrame(toCanvas, copyForReadback = false) {
@@ -93,7 +107,7 @@ async function timeGpu(depths, toCanvas) {
     const samples = [];
     for (let i = 0; i < WARMUPS + SAMPLE_COUNT; i++) {
         const start = performance.now();
-        if (depths) gpu.device.queue.writeBuffer(resources.depth, 0, depths);
+        if (depths) await uploadDepths(depths);
         submitFrame(toCanvas);
         await gpu.device.queue.onSubmittedWorkDone();
         if (i >= WARMUPS) samples.push(performance.now() - start);
@@ -114,7 +128,7 @@ function timeCpu(image) {
 }
 
 async function verifyOutput(cpuPixels) {
-    gpu.device.queue.writeBuffer(resources.depth, 0, view(wasm.depth_ptr(), Float32Array, resources.count));
+    await uploadDepths(view(wasm.depth_ptr(), Float32Array, resources.count));
     submitFrame(false, true);
     await gpu.device.queue.onSubmittedWorkDone();
     await resources.readback.mapAsync(GPUMapMode.READ);
@@ -147,6 +161,7 @@ async function run() {
         if (wasm.render_cpu() !== 0) throw new Error("relief CPU reference render failed");
         const packedPalette = new Uint32Array(4096);
         for (let i = 0; i < 4096; i++) packedPalette[i] = rgb[i * 3] | (rgb[i * 3 + 1] << 8) | (rgb[i * 3 + 2] << 16);
+        await resources?.stagingReady;
         buildResources(width, height);
         gpu.device.queue.writeBuffer(resources.palette, 0, packedPalette);
         cpuCanvas.hidden = true;
