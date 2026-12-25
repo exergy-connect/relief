@@ -7,6 +7,7 @@ const sizeSelect = document.querySelector("#size");
 const presentSelect = document.querySelector("#present");
 const SAMPLE_COUNT = 21;
 const WARMUPS = 3;
+const OFFSCREEN_FORMAT = "rgba8unorm";
 
 let wasm;
 let gpu;
@@ -30,35 +31,31 @@ function view(ptr, type, count) {
 function buildResources(width, height) {
     resources?.depth.destroy();
     resources?.palette.destroy();
-    resources?.output.destroy();
     resources?.params.destroy();
+    resources?.target.destroy();
     resources?.readback.destroy();
 
     const count = width * height;
     const bytes = count * 4;
     const depth = gpu.device.createBuffer({ size: bytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     const palette = gpu.device.createBuffer({ size: 4096 * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-    const output = gpu.device.createBuffer({ size: bytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
     const params = gpu.device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    // For the correctness check, and for timing without the canvas.
+    const target = gpu.device.createTexture({
+        size: [width, height],
+        format: OFFSCREEN_FORMAT,
+        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+    });
     const readback = gpu.device.createBuffer({ size: bytes, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
-
-    const computeGroup = gpu.device.createBindGroup({
-        layout: gpu.compute.getBindGroupLayout(0),
+    const group = gpu.device.createBindGroup({
+        layout: gpu.layout,
         entries: [
             { binding: 0, resource: { buffer: depth } },
             { binding: 1, resource: { buffer: palette } },
-            { binding: 2, resource: { buffer: output } },
-            { binding: 3, resource: { buffer: params } },
+            { binding: 2, resource: { buffer: params } },
         ],
     });
-    const renderGroup = gpu.device.createBindGroup({
-        layout: gpu.render.getBindGroupLayout(0),
-        entries: [
-            { binding: 3, resource: { buffer: params } },
-            { binding: 4, resource: { buffer: output } },
-        ],
-    });
-    resources = { width, height, count, depth, palette, output, params, readback, computeGroup, renderGroup };
+    resources = { width, height, count, depth, palette, params, target, readback, group };
     canvas.width = width;
     canvas.height = height;
     cpuCanvas.width = width;
@@ -66,38 +63,38 @@ function buildResources(width, height) {
     gpu.device.queue.writeBuffer(params, 0, new Uint32Array([width, height, 0, 0]));
 }
 
-function encodeFrame(copyForReadback = false, present = true) {
+function submitFrame(toCanvas, copyForReadback = false) {
     const encoder = gpu.device.createCommandEncoder();
-    const compute = encoder.beginComputePass();
-    compute.setPipeline(gpu.compute);
-    compute.setBindGroup(0, resources.computeGroup);
-    compute.dispatchWorkgroups(Math.ceil(resources.count / 256));
-    compute.end();
-
-    if (present) {
-        const pass = encoder.beginRenderPass({
-            colorAttachments: [{
-                view: context.getCurrentTexture().createView(),
-                clearValue: { r: 0, g: 0, b: 0, a: 1 },
-                loadOp: "clear",
-                storeOp: "store",
-            }],
-        });
-        pass.setPipeline(gpu.render);
-        pass.setBindGroup(0, resources.renderGroup);
-        pass.draw(3);
-        pass.end();
+    const pass = encoder.beginRenderPass({
+        colorAttachments: [{
+            view: (toCanvas ? context.getCurrentTexture() : resources.target).createView(),
+            clearValue: { r: 0, g: 0, b: 0, a: 1 },
+            loadOp: "clear",
+            storeOp: "store",
+        }],
+    });
+    pass.setPipeline(toCanvas ? gpu.canvasPipeline : gpu.offscreenPipeline);
+    pass.setBindGroup(0, resources.group);
+    pass.draw(3);
+    pass.end();
+    if (copyForReadback) {
+        // Rows must be multiples of 256 bytes, which both frame sizes are.
+        encoder.copyTextureToBuffer(
+            { texture: resources.target },
+            { buffer: resources.readback, bytesPerRow: resources.width * 4 },
+            [resources.width, resources.height],
+        );
     }
-    if (copyForReadback) encoder.copyBufferToBuffer(resources.output, 0, resources.readback, 0, resources.count * 4);
     gpu.device.queue.submit([encoder.finish()]);
 }
 
-async function timeGpu(depths, present) {
+// With `depths`, every sample uploads them first; without, they are on the GPU.
+async function timeGpu(depths, toCanvas) {
     const samples = [];
     for (let i = 0; i < WARMUPS + SAMPLE_COUNT; i++) {
         const start = performance.now();
-        gpu.device.queue.writeBuffer(resources.depth, 0, depths);
-        encodeFrame(false, present);
+        if (depths) gpu.device.queue.writeBuffer(resources.depth, 0, depths);
+        submitFrame(toCanvas);
         await gpu.device.queue.onSubmittedWorkDone();
         if (i >= WARMUPS) samples.push(performance.now() - start);
     }
@@ -118,7 +115,7 @@ function timeCpu(image) {
 
 async function verifyOutput(cpuPixels) {
     gpu.device.queue.writeBuffer(resources.depth, 0, view(wasm.depth_ptr(), Float32Array, resources.count));
-    encodeFrame(true, false);
+    submitFrame(false, true);
     await gpu.device.queue.onSubmittedWorkDone();
     await resources.readback.mapAsync(GPUMapMode.READ);
     const actual = new Uint32Array(resources.readback.getMappedRange());
@@ -168,10 +165,13 @@ async function run() {
         cpuCanvas.hidden = true;
         canvas.hidden = !includePresentation;
         const webgpu = await timeGpu(depths, includePresentation);
+        const redraw = await timeGpu(null, includePresentation);
+        const drawing = includePresentation ? "canvas draw" : "offscreen draw";
         results.textContent = [
             `${width} × ${height}, exact output match`,
             `CPU WASM render + canvas upload: median ${cpu.median.toFixed(2)} ms, p95 ${cpu.p95.toFixed(2)} ms`,
-            `WebGPU depth upload + compute${includePresentation ? " + canvas pass" : ""} + queue completion: median ${webgpu.median.toFixed(2)} ms, p95 ${webgpu.p95.toFixed(2)} ms`,
+            `WebGPU depth upload + ${drawing} + queue completion: median ${webgpu.median.toFixed(2)} ms, p95 ${webgpu.p95.toFixed(2)} ms`,
+            `WebGPU, same depths, ${drawing} + queue completion: median ${redraw.median.toFixed(2)} ms, p95 ${redraw.p95.toFixed(2)} ms`,
             `End-to-end ratio: ${(cpu.median / webgpu.median).toFixed(2)}×`,
             `The CPU timing includes canvas upload. The correctness readback is outside timed samples.`,
         ].join("\n");
@@ -199,14 +199,20 @@ async function initialize() {
         return r.text();
     });
     const module = device.createShaderModule({ code: source });
-    const compute = device.createComputePipeline({ layout: "auto", compute: { module, entryPoint: "colorize" } });
-    const render = device.createRenderPipeline({
-        layout: "auto",
+    const layout = device.createBindGroupLayout({
+        entries: [
+            { binding: 0, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "read-only-storage" } },
+            { binding: 1, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "read-only-storage" } },
+            { binding: 2, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
+        ],
+    });
+    const pipeline = (targetFormat) => device.createRenderPipeline({
+        layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }),
         vertex: { module, entryPoint: "fullscreen" },
-        fragment: { module, entryPoint: "present", targets: [{ format }] },
+        fragment: { module, entryPoint: "colorize", targets: [{ format: targetFormat }] },
         primitive: { topology: "triangle-list" },
     });
-    gpu = { device, compute, render };
+    gpu = { device, layout, canvasPipeline: pipeline(format), offscreenPipeline: pipeline(OFFSCREEN_FORMAT) };
 
     const response = await fetch("../../zig-out/relief-webgpu-bench.wasm");
     if (!response.ok) throw new Error(`Could not load WASM module (${response.status}); run bench/webgpu/build.sh first.`);

@@ -7,9 +7,7 @@ struct Params {
 
 @group(0) @binding(0) var<storage, read> depths: array<f32>;
 @group(0) @binding(1) var<storage, read> palette: array<u32>;
-@group(0) @binding(2) var<storage, read_write> output_pixels: array<u32>;
-@group(0) @binding(3) var<uniform> params: Params;
-@group(0) @binding(4) var<storage, read> display_pixels: array<u32>;
+@group(0) @binding(2) var<uniform> params: Params;
 
 // Exact for the benchmark's finite f32 inputs in [1, 9] and fixed [1, 9] map.
 // The CPU renderer evaluates this in f64. Integer arithmetic reproduces the
@@ -35,15 +33,6 @@ fn exact_palette_index(z: f32) -> u32 {
     return min(index, 4095u);
 }
 
-@compute @workgroup_size(256)
-fn colorize(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
-    let count = params.width * params.height;
-    if (i >= count) { return; }
-    let index = exact_palette_index(depths[i]);
-    output_pixels[i] = palette[index] | 0xff000000u;
-}
-
 struct VertexOut {
     @builtin(position) position: vec4<f32>,
 }
@@ -61,14 +50,8 @@ fn fullscreen(@builtin(vertex_index) vertex: u32) -> VertexOut {
 }
 
 @fragment
-fn present(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let x = min(u32(position.x), params.width - 1u);
-    let y = min(u32(position.y), params.height - 1u);
-    let packed = display_pixels[y * params.width + x];
-    return vec4<f32>(
-        f32(packed & 255u) / 255.0,
-        f32((packed >> 8u) & 255u) / 255.0,
-        f32((packed >> 16u) & 255u) / 255.0,
-        1.0,
-    );
+fn colorize(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    let at = vec2<u32>(position.xy);
+    let color = palette[exact_palette_index(depths[at.y * params.width + at.x])];
+    return vec4<f32>(unpack4x8unorm(color).rgb, 1.0);
 }
