@@ -243,6 +243,30 @@ one thread, i7-10850H, 1600 x 1600), the stage with the scan went from 37.8 to
 30.7 ms and coloring from 15.9 to 13.1. The output is identical and native speed did
 not change.
 
+## Four-lane linear colorization on WebAssembly
+
+On 2026-12-25, the fixed linear color path gained a WASM SIMD implementation
+that estimates palette indices in four `f32` lanes. Lanes near a palette
+rounding boundary use the exact `f64` sampler; mappings whose bounds or span do
+not round-trip exactly through `f32` keep the existing path. This uses the
+WASM SIMD four-lane `f32` width instead of the two-lane `f64` width.
+
+Chrome 158 headless with SwiftShader, Intel Core i7-10850H, Zig 0.17.1
+`ReleaseFast`, deterministic depths, Inlet palette. The prior-path medians are
+averages of two alternating paired runs; integrated-path values are 21-sample
+medians. Setup and allocation are excluded.
+
+| Frame | Prior WASM path | Integrated path | Change | Checksum |
+|---|---:|---:|---:|---|
+| 1920 × 1080 | 11.6 ms | 8.9 ms | −23% | `9eeee5a3` (same) |
+| 3840 × 2160 | 49.3 ms | 37.0 ms | −25% | `61a15f3a` (same) |
+
+The browser harness checked every output byte against scalar `palette.sample`
+for both benchmark images and 12,293 inputs around every palette threshold,
+range edges, and exceptional values. It also checked masked forward and reverse
+mapping against the scalar reference. These headless SwiftShader timings measure
+WASM CPU work, not iPhone GPU performance.
+
 ## Editor integration
 
 1. Validate and fit once. Keep the input, mask, palette, custom control points

@@ -1,5 +1,6 @@
 //! Borrowed, row-major planes. Strides count elements, not bytes.
 const std = @import("std");
+const builtin = @import("builtin");
 
 /// Straight-alpha sRGB in memory order R, G, B, A.
 pub const Pixel = [4]u8;
@@ -186,6 +187,10 @@ const Render = struct {
                 const mask = if (self.mask) |flags| flags.row(y) else null;
                 const start = switch (kind) {
                     .scalar => 0,
+                    .linear => if (builtin.cpu.arch == .wasm32)
+                        self.linearWasmRow(src, dst, mask)
+                    else
+                        self.vectorRow(kind, src, dst, mask, log_span, finite_log_delta),
                     else => self.vectorRow(kind, src, dst, mask, log_span, finite_log_delta),
                 };
                 for (start..src.len) |x| {
@@ -204,6 +209,66 @@ const Render = struct {
     }
 
     const Mode = enum { scalar, linear, square, gamma, inverse, log, curve, cdf };
+
+    // WebAssembly SIMD has four f32 lanes but only two f64 lanes. Estimate
+    // linear palette indices in f32, and send values near a half-integer
+    // rounding boundary through the exact f64 sampler. Bounds and span must
+    // be exactly representable as f32; unusual mappings keep the general path.
+    fn linearWasmRow(self: *const Render, src: []const f32, dst: []Pixel, mask: ?[]const u8) usize {
+        const n = std.simd.suggestVectorLength(f32) orelse return 0;
+        const m = self.mapping;
+        const near: f32 = @floatCast(m.near);
+        const far: f32 = @floatCast(m.far);
+        const span64 = m.far - m.near;
+        const span: f32 = @floatCast(span64);
+        if (@as(f64, @floatCast(near)) != m.near or
+            @as(f64, @floatCast(far)) != m.far or
+            @as(f64, @floatCast(span)) != span64 or
+            !std.math.isFinite(span) or span < 1.1754943508222875e-38)
+            return 0;
+
+        const F = @Vector(n, f32);
+        const I = @Vector(n, i32);
+        const near_v: F = @splat(near);
+        const span_v: F = @splat(span);
+        const one: F = @splat(1);
+        const scale: F = @splat(4095);
+        const half: F = @splat(0.5);
+        const safe_margin: f32 = 0.0078125; // 16 * f32 epsilon * 4095
+        const end = src.len - src.len % n;
+        var i: usize = 0;
+        while (i < end) : (i += n) {
+            const z: F = src[i..][0..n].*;
+            var valid = @abs(z) < @as(F, @splat(std.math.inf(f32)));
+            if (mask) |flags| {
+                const bytes: @Vector(n, u8) = flags[i..][0..n].*;
+                valid = valid & (bytes != @as(@Vector(n, u8), @splat(0)));
+            }
+            const in_range = valid & (z >= near_v) & (z <= @as(F, @splat(far)));
+            const safe_z = @select(f32, in_range, z, near_v);
+            const u = (safe_z - near_v) / span_v;
+            const v = if (m.reverse) one - u else u;
+            const rounded = v * scale + half;
+            const indices: I = @intFromFloat(rounded);
+            inline for (0..n) |lane| {
+                if (!valid[lane]) {
+                    dst[i + lane] = m.invalid;
+                } else if (!in_range[lane]) {
+                    dst[i + lane] = self.palette.sample(m, @floatCast(z[lane]));
+                } else {
+                    const scaled = v[lane] * 4095;
+                    const distance = @abs((scaled - @floor(scaled)) - 0.5);
+                    if (distance <= safe_margin) {
+                        dst[i + lane] = self.palette.sample(m, @floatCast(z[lane]));
+                    } else {
+                        const rgb = self.palette.table[@intCast(indices[lane])];
+                        dst[i + lane] = .{ rgb[0], rgb[1], rgb[2], 255 };
+                    }
+                }
+            }
+        }
+        return end;
+    }
 
     // Preserve the reference f64 division and rounding at lookup boundaries.
     // Replace invalid lanes before conversion to integer, then restore their RGBA.
