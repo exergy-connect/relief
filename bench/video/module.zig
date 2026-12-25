@@ -26,6 +26,9 @@ var pixels: []c.Pixel = &.{};
 var check: []c.Pixel = &.{};
 var palette: c.Palette = undefined;
 var sequence: ?video.Video = null;
+var scratch: []c.Pixel = &.{};
+var steps: [shade.max_reach + 1][4]f32 = undefined;
+var toward: [3]f32 = undefined;
 var last: video.Frame = .{ .key = false, .reason = .none, .drawn = 0, .tiles = 0 };
 
 fn replace(comptime T: type, old: []T, len: usize) ![]T {
@@ -50,6 +53,7 @@ export fn setup(w: u32, h: u32, clip_index: u32) i32 {
     other = replace(f32, other, count) catch return 2;
     pixels = replace(c.Pixel, pixels, count) catch return 2;
     check = replace(c.Pixel, check, count) catch return 2;
+    scratch = replace(c.Pixel, scratch, count) catch return 2;
     const bw = w + pan_step * frame_count;
     for (base, 0..) |*d, i| d.* = surface(@floatFromInt(i % bw), @floatFromInt(i / bw), false);
     for (other, 0..) |*d, i| d.* = surface(@floatFromInt(i % w), @floatFromInt(i / w), true);
@@ -157,4 +161,57 @@ export fn frames() u32 {
 
 export fn pixelsAt() u32 {
     return @intCast(@intFromPtr(pixels.ptr));
+}
+
+// For the WebGPU comparison: color the current depths with the current
+// mapping into `check`, then time shading a copy of it on the CPU.
+
+export fn colorOnly() i32 {
+    const s = if (sequence) |*v| v else return 1;
+    c.renderInto(view(), null, .{ .data = check, .width = width, .height = height, .stride = width }, s.mapping, &palette) catch return 2;
+    return 0;
+}
+
+export fn shadeOnly() i32 {
+    @memcpy(scratch, check);
+    shade.apply(view(), .{ .data = scratch, .width = width, .height = height, .stride = width }, light, .{ .x = 0, .y = 0, .width = width, .height = height }) catch return 1;
+    return 0;
+}
+
+/// Fill the ray table and the light vector. Returns 0 on success.
+export fn gpuTable() i32 {
+    toward = shade.table(light, &steps) catch return 1;
+    return 0;
+}
+
+export fn depthAt() u32 {
+    return @intCast(@intFromPtr(depths.ptr));
+}
+
+export fn checkAt() u32 {
+    return @intCast(@intFromPtr(check.ptr));
+}
+
+export fn stepsAt() u32 {
+    return @intCast(@intFromPtr(&steps));
+}
+
+export fn towardAt() u32 {
+    return @intCast(@intFromPtr(&toward));
+}
+
+export fn lightScale() f32 {
+    return light.scale;
+}
+
+export fn lightAmbient() f32 {
+    return light.ambient;
+}
+
+export fn lightReach() u32 {
+    return light.reach;
+}
+
+export fn lightCasts() u32 {
+    return @intFromBool(light.shadows and light.reach > 0 and light.elevation < 90);
 }

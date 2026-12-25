@@ -1,4 +1,5 @@
 import { clips, load, measure, pixels, sizes } from "./cases.js";
+import { compare, initGpu, shadeOnGpu } from "./gpu.js";
 
 const status = document.querySelector("#status");
 const table = document.querySelector("#results");
@@ -62,9 +63,62 @@ async function initialize() {
     if (baseline) modules.push(await fetched(baseline));
     status.textContent = `WASM ready${baseline ? `, with ${baseline} as the baseline` : ""}. Choose a frame size and run the benchmark.`;
     button.disabled = false;
+    gpuButton.disabled = false;
+}
+
+const gpuStatus = document.querySelector("#gpu-status");
+const gpuTable = document.querySelector("#gpu-results");
+const gpuRows = gpuTable.querySelector("tbody");
+const gpuButton = document.querySelector("#gpu-run");
+const Clip = { still: 0, object: 1, ripple: 2, pan: 3, cut: 4, noise: 5 };
+let gpu;
+
+function must(code, what) {
+    if (code !== 0) throw new Error(`${what} failed (${code})`);
+}
+
+async function runGpu() {
+    gpuButton.disabled = true;
+    button.disabled = true;
+    gpuRows.replaceChildren();
+    gpuTable.hidden = false;
+    try {
+        gpu ??= await initGpu();
+        const wasm = modules[0];
+        const [width, height] = sizes[sizeSelect.value];
+        for (const [i, item] of clips.entries()) {
+            gpuStatus.textContent = `${i + 1} of ${clips.length}: ${item.name} on ${gpu.name}`;
+            await painted();
+            must(wasm.setup(width, height, Clip[item.clip]), "setup");
+            must(wasm.start(1), "start");
+            must(wasm.prepare(0), "prepare");
+            must(wasm.process(), "process");
+            must(wasm.colorOnly(), "colorOnly");
+            must(wasm.gpuTable(), "gpuTable");
+            const cpu = [];
+            for (let k = 0; k < 5; k++) {
+                const start = performance.now();
+                must(wasm.shadeOnly(), "shadeOnly");
+                cpu.push(performance.now() - start);
+            }
+            cpu.sort((a, b) => a - b);
+            const result = await shadeOnGpu(gpu, wasm, width, height, 10);
+            const { far, most } = compare(result.pixels, pixels(wasm, width, height));
+            const cells = [item.name, cpu[2].toFixed(1), result.compute.toFixed(2), result.round.toFixed(1), far, most];
+            const row = gpuRows.insertRow();
+            for (const cell of cells) row.insertCell().textContent = cell;
+        }
+        gpuStatus.textContent = `Done: ${width} × ${height} on ${gpu.name}. A handful of channels off by more than 1 means a shadow edge fell on the other side of a pixel; many means a bug.`;
+    } catch (error) {
+        gpuStatus.textContent = `${error.name}: ${error.message}`;
+    } finally {
+        gpuButton.disabled = false;
+        button.disabled = false;
+    }
 }
 
 button.addEventListener("click", () => void run());
+gpuButton.addEventListener("click", () => void runGpu());
 initialize().catch((error) => {
     status.textContent = `${error.name}: ${error.message}`;
 });

@@ -24,6 +24,24 @@ python3 -m http.server 8765 --bind 127.0.0.1
 For the browser, open `http://127.0.0.1:8765/bench/video/` and press **Run
 benchmark**.
 
+## Shading on WebGPU
+
+The page's second button, **Run WebGPU shading**, takes each clip's first
+frame, colored by WASM, and shades it three ways: WASM `shade.apply`, a WebGPU
+compute shader ([shade.wgsl](shade.wgsl)) alone, and the shader with uploading
+the depths and colors and reading the picture back. It needs a browser with
+WebGPU (Chrome or Edge 113+, Safari 26+) and a secure context: `127.0.0.1`
+works, and another device needs HTTPS (see [the WebGPU
+benchmark](../webgpu/README.md)).
+
+The shader steps its rays through the same pixels as the CPU, from
+`shade.table`. GPU division, square roots and rounding can differ slightly, so
+the page reports the channels off by more than one shade instead of requiring
+exact bytes. A few mean a shadow edge fell on the other side of a pixel; many
+mean a bug. A JavaScript copy of the shader's arithmetic in `f32` matched the
+WASM pictures exactly, but the shader itself has not run yet: the machine it
+was written on has no GPU.
+
 ## Compare with a baseline
 
 As with `bench/wasm`, build the baseline from another checkout with this

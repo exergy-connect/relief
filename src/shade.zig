@@ -96,12 +96,7 @@ pub fn apply(depth: color.Depth, target: color.Target, light: Light, rect: color
     if (rect.width == 0 or rect.height == 0) return;
     const p = Prepared.init(light);
     var steps: Steps = .{};
-    if (p.casts) for (1..@as(usize, light.reach) + 1) |s| {
-        const t: f32 = @floatFromInt(s);
-        steps.dx[s] = @intFromFloat(@round(t * p.dx));
-        steps.dy[s] = @intFromFloat(@round(t * p.dy));
-        steps.rise[s] = t * p.rise;
-    };
+    fillSteps(p, light.reach, &steps);
     // Each block gets the lowest ceiling that still covers every ray from it.
     var by = rect.y;
     while (by < rect.y + rect.height) : (by += block) {
@@ -112,6 +107,31 @@ pub fn apply(depth: color.Depth, target: color.Target, light: Light, rect: color
             shadeBlock(depth, target, light, p, &steps, ceiling, b);
         }
     }
+}
+
+fn fillSteps(p: Prepared, reach: usize, steps: *Steps) void {
+    if (p.casts) for (1..reach + 1) |s| {
+        const t: f32 = @floatFromInt(s);
+        steps.dx[s] = @intFromFloat(@round(t * p.dx));
+        steps.dy[s] = @intFromFloat(@round(t * p.dy));
+        steps.rise[s] = t * p.rise;
+    };
+}
+
+/// What a GPU port needs to shade like `apply`. `steps[s]` for s in
+/// 1..reach holds the ray's x and y offsets and its rise at step s. Returns
+/// the unit vector toward the light, and zero steps when nothing casts.
+pub fn table(light: Light, steps: [][4]f32) ![3]f32 {
+    try light.validate();
+    if (light.reach > max_reach or steps.len < @as(usize, light.reach) + 1) return error.InvalidLight;
+    const p = Prepared.init(light);
+    var all: Steps = .{};
+    fillSteps(p, light.reach, &all);
+    @memset(steps, .{ 0, 0, 0, 0 });
+    if (p.casts) for (1..@as(usize, light.reach) + 1) |s| {
+        steps[s] = .{ @floatFromInt(all.dx[s]), @floatFromInt(all.dy[s]), all.rise[s], 0 };
+    };
+    return p.light;
 }
 
 fn shadeBlock(depth: color.Depth, target: color.Target, light: Light, p: Prepared, steps: *const Steps, ceiling: f32, rect: color.Rect) void {
