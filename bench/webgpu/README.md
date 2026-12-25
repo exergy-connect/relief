@@ -99,6 +99,20 @@ has presented the frame. An earlier version colored the pixels in a compute pass
 and drew them in a second pass. At 4K it needed a 33 MB color buffer, took 3 to
 4 ms longer on an Intel Gen9 GPU and equally long on a Quadro T1000.
 
+Depths go to the GPU through one mapped buffer that is reused, 33 MB at 4K.
+Medians of a frame with new depths in headless Chrome 158, in milliseconds:
+
+| Upload | Intel, 1080p | Intel, 4K | T1000, 1080p | T1000, 4K |
+|---|---:|---:|---:|---:|
+| `queue.writeBuffer` | 12.9 | 35.4 | 8.9 | 23.9 |
+| One reused mapped buffer | 8.4 | 22.1 | 5.4 | 12.0 |
+| Three of them in turn | 8.3 | 22.0 | 5.1 | 11.7 |
+
+In another run, a new mapped buffer for every frame took 50.1 ms at 4K on the
+Intel GPU and 26.7 on the T1000, and `writeBuffer` in pieces of 4 MB 37.6 and 29.8.
+The reuse pays off when frames follow each other; a single picture also pays for
+creating the buffer.
+
 Uncheck “Draw to canvas” to measure upload plus drawing without presentation,
 which is useful for headless SwiftShader runs. The one correctness readback
 copies the full frame, so start with 1080p on a device with limited memory.
