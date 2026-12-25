@@ -55,17 +55,28 @@ share of tiles it redrew, key frames counted in full.
 
 ## Results
 
-Node 22.24 on the cloud host where the benchmark was written, 1920 × 1080,
-mean ms per frame, one run:
+Node 22.24 on the shared cloud host where the benchmark was written, 1920 ×
+1080, mean ms per frame, one run. Full frames varied from about 165 to 255 ms
+between runs on this host, so compare runs on a quiet machine.
 
 | Clip | Full | Key frames | Speedup | Key frames taken | Tiles redrawn |
 |---|---:|---:|---:|---:|---:|
-| Still | 874.4 | 197.5 | 4.4× | 2 | 7% |
-| Moving object | 821.6 | 164.1 | 5.0× | 2 | 9% |
-| Ripple in a quarter | 794.6 | 376.4 | 2.1× | 2 | 38% |
-| Pan | 921.2 | 852.7 | 1.1× | 30 | 100% |
-| Scene cut | 877.2 | 198.2 | 4.4× | 3 | 13% |
-| Noise | 155.5 | 166.6 | 0.9× | 30 | 100% |
+| Still | 216.2 | 14.1 | 15.3× | 2 | 7% |
+| Moving object | 243.9 | 19.8 | 12.3× | 2 | 9% |
+| Ripple in a quarter | 255.3 | 101.0 | 2.5× | 2 | 38% |
+| Pan | 201.9 | 252.3 | 0.8× | 30 | 100% |
+| Scene cut | 199.4 | 32.6 | 6.1× | 3 | 13% |
+| Noise | 193.9 | 169.2 | 1.1× | 30 | 100% |
 
-Shading with cast shadows dominates a full frame. Noise is quicker because its
-rays meet a higher sample almost at once.
+Pan and noise change every tile, so every frame is a key frame. The first
+version took about 870 ms for a full frame and about 95 ms for an unchanged
+one. Two changes brought that down with the same pictures, checksum for
+checksum:
+
+- Cast shadows stop a ray once it rises above the highest surface it can still
+  meet. That ceiling is now found per 32 × 32 block instead of per call, with
+  the ray's steps in a table, so most rays stop after a few steps.
+- Finding changed tiles compares depths as 8-lane integer vectors and stops
+  as soon as the frame must be a key frame anyway.
+
+`node bench/video/run.mjs --clip object` runs only the clips named.

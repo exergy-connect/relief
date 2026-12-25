@@ -70,20 +70,54 @@ const Prepared = struct {
     }
 };
 
+/// Longest `reach` that `apply` accepts.
+pub const max_reach = 1024;
+
+/// Side of the blocks that share one early-exit ceiling.
+const block = 32;
+
+/// The ray's integer steps and its height above the start at each step.
+const Steps = struct {
+    dx: [max_reach + 1]i32 = undefined,
+    dy: [max_reach + 1]i32 = undefined,
+    rise: [max_reach + 1]f32 = undefined,
+};
+
 /// Shade `rect` of `target`, already colored from `depth`, in place. Reads
 /// depths outside the rectangle as needed. Leaves pixels with nonfinite depth
 /// or zero alpha as they are.
 pub fn apply(depth: color.Depth, target: color.Target, light: Light, rect: color.Rect) !void {
     try light.validate();
+    if (light.reach > max_reach) return error.InvalidLight;
     try depth.validate();
     try target.validate();
     if (target.width != depth.width or target.height != depth.height) return error.ShapeMismatch;
     _ = try target.subview(rect);
     if (rect.width == 0 or rect.height == 0) return;
     const p = Prepared.init(light);
-    const ceiling = if (p.casts) highest(depth, light, p, rect) else 0;
+    var steps: Steps = .{};
+    if (p.casts) for (1..@as(usize, light.reach) + 1) |s| {
+        const t: f32 = @floatFromInt(s);
+        steps.dx[s] = @intFromFloat(@round(t * p.dx));
+        steps.dy[s] = @intFromFloat(@round(t * p.dy));
+        steps.rise[s] = t * p.rise;
+    };
+    // Each block gets the lowest ceiling that still covers every ray from it.
+    var by = rect.y;
+    while (by < rect.y + rect.height) : (by += block) {
+        var bx = rect.x;
+        while (bx < rect.x + rect.width) : (bx += block) {
+            const b = color.Rect{ .x = bx, .y = by, .width = @min(block, rect.x + rect.width - bx), .height = @min(block, rect.y + rect.height - by) };
+            const ceiling = if (p.casts) highest(depth, light, p, b) else 0;
+            shadeBlock(depth, target, light, p, &steps, ceiling, b);
+        }
+    }
+}
+
+fn shadeBlock(depth: color.Depth, target: color.Target, light: Light, p: Prepared, steps: *const Steps, ceiling: f32, rect: color.Rect) void {
     const w = depth.width;
     const h = depth.height;
+    const half = 0.5 * light.scale;
     for (rect.y..rect.y + rect.height) |y| {
         const row = depth.row(y);
         const up = depth.row(if (y == 0) 0 else y - 1);
@@ -97,12 +131,11 @@ pub fn apply(depth: color.Depth, target: color.Target, light: Light, rect: color
             const above = finiteOr(up[x], d);
             const below = finiteOr(down[x], d);
             // Height is -depth * scale; the normal is (-dh/dx, -dh/dy, 1).
-            const half = 0.5 * light.scale;
             const nx = (right - left) * half;
             const ny = (below - above) * half;
             const len = @sqrt(nx * nx + ny * ny + 1);
             var lit = @max(0, (nx * p.light[0] + ny * p.light[1] + p.light[2]) / len);
-            if (lit > 0 and p.casts and shadowed(depth, light, p, ceiling, x, y, -d * light.scale)) lit = 0;
+            if (lit > 0 and p.casts and shadowed(depth, light.reach, light.scale, steps, ceiling, x, y, -d * light.scale)) lit = 0;
             const f = light.ambient + (1 - light.ambient) * lit;
             inline for (0..3) |c| {
                 out[x][c] = @intFromFloat(@round(@as(f32, @floatFromInt(out[x][c])) * f));
@@ -115,24 +148,22 @@ fn finiteOr(v: f32, fallback: f32) f32 {
     return if (std.math.isFinite(v)) v else fallback;
 }
 
-/// The step `s` sample of the ray from (x, y), or null past the frame edge.
-inline fn sampleAt(p: Prepared, x: usize, y: usize, s: usize, w: usize, h: usize) ?[2]usize {
-    const t: f32 = @floatFromInt(s);
-    const fx = @as(f32, @floatFromInt(x)) + @round(t * p.dx);
-    const fy = @as(f32, @floatFromInt(y)) + @round(t * p.dy);
-    if (fx < 0 or fy < 0 or fx >= @as(f32, @floatFromInt(w)) or fy >= @as(f32, @floatFromInt(h))) return null;
-    return .{ @intFromFloat(fx), @intFromFloat(fy) };
-}
-
-fn shadowed(depth: color.Depth, light: Light, p: Prepared, ceiling: f32, x: usize, y: usize, h0: f32) bool {
+fn shadowed(depth: color.Depth, reach: usize, scale: f32, steps: *const Steps, ceiling: f32, x: usize, y: usize, h0: f32) bool {
+    const w: i64 = @intCast(depth.width);
+    const h: i64 = @intCast(depth.height);
+    const stride: i64 = @intCast(depth.stride);
+    const ix: i64 = @intCast(x);
+    const iy: i64 = @intCast(y);
     var s: usize = 1;
-    while (s <= light.reach) : (s += 1) {
-        const ray = h0 + @as(f32, @floatFromInt(s)) * p.rise;
+    while (s <= reach) : (s += 1) {
+        const ray = h0 + steps.rise[s];
         // Nothing the ray can still meet is higher: the answer is already known.
         if (ray >= ceiling) return false;
-        const at = sampleAt(p, x, y, s, depth.width, depth.height) orelse return false;
-        const d = depth.row(at[1])[at[0]];
-        if (std.math.isFinite(d) and -d * light.scale > ray) return true;
+        const sx = ix + steps.dx[s];
+        const sy = iy + steps.dy[s];
+        if (sx < 0 or sy < 0 or sx >= w or sy >= h) return false;
+        const d = depth.data[@intCast(sy * stride + sx)];
+        if (std.math.isFinite(d) and -d * scale > ray) return true;
     }
     return false;
 }
@@ -147,12 +178,24 @@ fn highest(depth: color.Depth, light: Light, p: Prepared, rect: color.Rect) f32 
     const x1 = @min(depth.width, rect.x + rect.width + if (p.dx > 0) rx else 0);
     const y0 = if (p.dy < 0) rect.y -| ry else rect.y;
     const y1 = @min(depth.height, rect.y + rect.height + if (p.dy > 0) ry else 0);
+    const V = @Vector(8, f32);
+    const inf: V = @splat(std.math.inf(f32));
+    var lanes = inf;
     var least = std.math.inf(f32);
     for (y0..y1) |y| {
-        for (depth.row(y)[x0..x1]) |d| {
+        const r = depth.row(y)[x0..x1];
+        var i: usize = 0;
+        while (i + 8 <= r.len) : (i += 8) {
+            const v: V = r[i..][0..8].*;
+            // Nonfinite depths are skipped: NaN fails the test, and an
+            // infinity minus itself is NaN.
+            lanes = @min(lanes, @select(f32, v - v == @as(V, @splat(0)), v, inf));
+        }
+        for (r[i..]) |d| {
             if (std.math.isFinite(d)) least = @min(least, d);
         }
     }
+    least = @min(least, @reduce(.Min, lanes));
     return if (std.math.isFinite(least)) -least * light.scale else -std.math.inf(f32);
 }
 

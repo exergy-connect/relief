@@ -104,11 +104,11 @@ pub const Video = struct {
         var reason: Reason = if (!self.started) .first else if (self.force) .forced else if (self.since_key + 1 >= self.options.key_interval) .interval else .none;
         var drawn: usize = 0;
         if (reason == .none) {
-            const clipped = self.findChanges(depth);
             const total: f32 = @floatFromInt(self.width * self.height);
-            if (@as(f32, @floatFromInt(clipped)) > self.options.max_clipped * total) {
-                reason = .clipped;
-            } else {
+            if (self.findChanges(depth)) |clipped| {
+                if (@as(f32, @floatFromInt(clipped)) > self.options.max_clipped * total) reason = .clipped;
+            } else reason = .redrawn;
+            if (reason == .none) {
                 drawn = self.grow();
                 if (@as(f32, @floatFromInt(drawn)) > self.options.max_redrawn * @as(f32, @floatFromInt(tiles))) reason = .redrawn;
             }
@@ -140,9 +140,12 @@ pub const Video = struct {
     }
 
     /// Mark tiles whose depths differ bit for bit from the last frame. Returns
-    /// how many changed depths fall outside the current range.
-    fn findChanges(self: *Video, depth: color.Depth) usize {
+    /// how many changed depths fall outside the current range, or null as soon
+    /// as so many tiles changed that the frame must be a key frame anyway.
+    fn findChanges(self: *Video, depth: color.Depth) ?usize {
         var clipped: usize = 0;
+        var count: usize = 0;
+        const most = self.options.max_redrawn * @as(f32, @floatFromInt(self.columns * self.rows));
         const near: f32 = @floatCast(self.mapping.near);
         const far: f32 = @floatCast(self.mapping.far);
         for (0..self.rows) |ty| for (0..self.columns) |tx| {
@@ -151,15 +154,31 @@ pub const Video = struct {
             for (r.y..r.y + r.height) |y| {
                 const now = depth.row(y)[r.x..][0..r.width];
                 const before = self.previous[y * self.width + r.x ..][0..r.width];
-                if (std.mem.eql(u8, std.mem.sliceAsBytes(now), std.mem.sliceAsBytes(before))) continue;
+                if (same(now, before)) continue;
                 any = true;
                 for (now, before) |a, b| {
                     if (@as(u32, @bitCast(a)) != @as(u32, @bitCast(b)) and !(a >= near and a <= far)) clipped += 1;
                 }
             }
             self.changed[ty * self.columns + tx] = any;
+            count += @intFromBool(any);
+            if (@as(f32, @floatFromInt(count)) > most) return null;
         };
         return clipped;
+    }
+
+    fn same(a: []const f32, b: []const f32) bool {
+        const V = @Vector(8, u32);
+        var diff: V = @splat(0);
+        var i: usize = 0;
+        while (i + 8 <= a.len) : (i += 8) {
+            const x: V = @bitCast(@as(@Vector(8, f32), a[i..][0..8].*));
+            const y: V = @bitCast(@as(@Vector(8, f32), b[i..][0..8].*));
+            diff |= x ^ y;
+        }
+        var rest: u32 = @reduce(.Or, diff);
+        for (a[i..], b[i..]) |x, y| rest |= @as(u32, @bitCast(x)) ^ @as(u32, @bitCast(y));
+        return rest == 0;
     }
 
     /// Grow changed tiles by the shading's spread. Returns the dirty count.
