@@ -195,6 +195,25 @@ policy. With those tests inside the loop, a dense serial fit was about 20%
 slower. ReleaseSafe tests compare serial, parallel and unevenly divided fits
 for every range kind, with and without a mask.
 
+## WASM SIMD percentile scan follow-up
+
+The percentile scan compares SIMD lanes against the current radix prefix and
+only performs scalar histogram updates for matching lanes. Targets with a
+suggested vector length of one keep the scalar scan. On 2026-12-24, two
+baseline/candidate pairs ran in alternating order on the same host; values
+below average the two run medians. Checksums matched in every pair.
+
+| 4K percentile fit | Scalar scan | SIMD prefix filter | Speedup |
+|---|---:|---:|---:|
+| WASM `simd128`, dense | 103.65 ms | 92.65 ms | 1.12× |
+| WASM `simd128`, masked | 150.80 ms | 105.31 ms | 1.43× |
+| Native CPU, dense | 65.92 ms | 46.31 ms | 1.42× |
+| Native CPU, masked | 90.72 ms | 53.60 ms | 1.69× |
+
+The gain is clearest for masked inputs. The single-threaded WASI runtime still
+does not benefit from parallel percentile tasks; this change accelerates the
+scan itself.
+
 ## Editor integration
 
 1. Validate and fit once. Keep the input, mask, palette, custom control points
