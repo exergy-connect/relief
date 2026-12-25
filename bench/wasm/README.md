@@ -29,8 +29,8 @@ power state, and repeat runs to see variability.
 WebAssembly SIMD has four `f32` lanes and two `f64` lanes. The WASM-only linear
 path estimates four palette indices at once, then uses the exact `f64` sampler
 for values within `0.0078125` of a half-integer palette boundary. It uses the
-general path when the mapping bounds and span cannot be represented exactly as
-`f32`, and preserves the regular clamp, mask, and invalid-depth behavior.
+general vector path when the near bound is more than 8 spans from zero, because
+rounding it to `f32` could then use up that margin, and preserves the regular clamp, mask, and invalid-depth behavior.
 
 Chrome 158 headless with SwiftShader on an Intel Core i7-10850H, Zig 0.17.1
 `ReleaseFast`, deterministic depths, and the Inlet palette:

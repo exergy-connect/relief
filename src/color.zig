@@ -188,7 +188,8 @@ const Render = struct {
                 const start = switch (kind) {
                     .scalar => 0,
                     .linear => if (builtin.cpu.arch == .wasm32)
-                        self.linearWasmRow(src, dst, mask)
+                        self.linearWasmRow(src, dst, mask) orelse
+                            self.vectorRow(kind, src, dst, mask, log_span, finite_log_delta)
                     else
                         self.vectorRow(kind, src, dst, mask, log_span, finite_log_delta),
                     else => self.vectorRow(kind, src, dst, mask, log_span, finite_log_delta),
@@ -212,20 +213,20 @@ const Render = struct {
 
     // WebAssembly SIMD has four f32 lanes but only two f64 lanes. Estimate
     // linear palette indices in f32, and send values near a half-integer
-    // rounding boundary through the exact f64 sampler. Bounds and span must
-    // be exactly representable as f32; unusual mappings keep the general path.
-    fn linearWasmRow(self: *const Render, src: []const f32, dst: []Pixel, mask: ?[]const u8) usize {
-        const n = std.simd.suggestVectorLength(f32) orelse return 0;
+    // rounding boundary through the exact f64 sampler.
+    //
+    // With e = 2^-24, rounding `near` moves an index by at most
+    // 4095 e |near| / span, and rounding the span, the subtraction, the
+    // division, the reversal and the product by about 4095 e each. With |near|
+    // at most 8 spans that is 13 * 4095 e = 0.0032, less than half the margin.
+    // Null for other mappings: they keep the general path.
+    fn linearWasmRow(self: *const Render, src: []const f32, dst: []Pixel, mask: ?[]const u8) ?usize {
+        const n = std.simd.suggestVectorLength(f32) orelse return null;
         const m = self.mapping;
         const near: f32 = @floatCast(m.near);
         const far: f32 = @floatCast(m.far);
-        const span64 = m.far - m.near;
-        const span: f32 = @floatCast(span64);
-        if (@as(f64, @floatCast(near)) != m.near or
-            @as(f64, @floatCast(far)) != m.far or
-            @as(f64, @floatCast(span)) != span64 or
-            !std.math.isFinite(span) or span < 1.1754943508222875e-38)
-            return 0;
+        const span: f32 = @floatCast(m.far - m.near);
+        if (!std.math.isFinite(span) or span < std.math.floatMin(f32) or !(@abs(near) <= 8 * span)) return null;
 
         const F = @Vector(n, f32);
         const I = @Vector(n, i32);
