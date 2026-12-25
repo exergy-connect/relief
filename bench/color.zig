@@ -3,7 +3,7 @@ const std = @import("std");
 const c = @import("relief").color;
 const Io = std.Io;
 
-const Job = enum { palette, min_max, percentiles, linear, changing, squared, gamma, log, inverse, equalized, curve, parallel, parallel_log, parallel_gamma, parallel_curve };
+const Job = enum { palette, min_max, percentiles, percentiles_parallel, linear, changing, squared, gamma, log, inverse, equalized, curve, parallel, parallel_log, parallel_gamma, parallel_curve };
 const controls = [_]c.Point{
     .{ .x = 0, .y = 0 }, .{ .x = 0.58, .y = 0.23 }, .{ .x = 0.87, .y = 0.40 }, .{ .x = 1, .y = 1 },
 };
@@ -22,8 +22,12 @@ const Scene = struct {
                 self.palette = c.Palette.init(.inlet);
                 std.mem.doNotOptimizeAway(&self.palette);
             },
-            .min_max, .percentiles => {
-                const fit = try c.fit(self.depth, self.mask, if (job == .min_max) .min_max else .{ .percentile = .{ .low = 0.01, .high = 0.99 } });
+            .min_max, .percentiles, .percentiles_parallel => {
+                const range: c.Range = if (job == .min_max) .min_max else .{ .percentile = .{ .low = 0.01, .high = 0.99 } };
+                const fit = if (job == .percentiles_parallel)
+                    try c.fitParallel(io, 6, self.depth, self.mask, range)
+                else
+                    try c.fit(self.depth, self.mask, range);
                 self.bounds = .{ fit.mapping.near, fit.mapping.far };
                 std.mem.doNotOptimizeAway(&self.bounds);
             },
@@ -57,7 +61,7 @@ const Scene = struct {
         }
         std.mem.sort(f64, &samples, {}, std.sort.asc(f64));
         const hash = std.hash.Wyhash.hash(0, switch (job) {
-            .min_max, .percentiles => std.mem.asBytes(&self.bounds),
+            .min_max, .percentiles, .percentiles_parallel => std.mem.asBytes(&self.bounds),
             .palette => std.mem.asBytes(&self.palette),
             else => std.mem.sliceAsBytes(self.target.data),
         });
@@ -102,6 +106,7 @@ fn bench(io: Io, allocator: std.mem.Allocator, w: usize, h: usize, padded: bool)
     }
     try scene.measure(io, .min_max);
     try scene.measure(io, .percentiles);
+    try scene.measure(io, .percentiles_parallel);
 }
 
 pub fn main(init: std.process.Init) !void {

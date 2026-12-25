@@ -128,6 +128,19 @@ pass, four radix passes select both ranks with two 256-entry counters
 (4 KiB total on 64-bit targets). The input stays in place. Reuse the mapping
 for dirty regions and fitting comparisons. Request clipping counts separately.
 
+`color.fitParallel(io, max_tasks, depth, mask, range)` gives the same result
+with parallel scans. A host with its own scheduler can use `color.Fitting`:
+
+```zig
+var fitting = try color.Fitting.init(depth, mask, range, .linear);
+while (fitting.result == null) {
+    // Scan every row once, on as many threads as there are parts.
+    fitting.scan(&parts[0], 0, middle);
+    fitting.scan(&parts[1], middle, depth.height);
+    try fitting.advance(&parts);
+}
+```
+
 ## Depth transfers
 
 ![Sailboat with six different transfers and the Inlet palette](docs/transfers.png)

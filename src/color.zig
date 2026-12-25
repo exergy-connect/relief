@@ -73,7 +73,10 @@ pub const Cdf = curves.Cdf;
 pub const fitWithTransfer = @import("color/range.zig").fitWithTransfer;
 pub const equalize = @import("color/range.zig").equalize;
 pub const fit = @import("color/range.zig").fit;
+pub const fitParallel = @import("color/range.zig").fitParallel;
+pub const fitParallelWithTransfer = @import("color/range.zig").fitParallelWithTransfer;
 pub const Fit = @import("color/range.zig").Fit;
+pub const Fitting = @import("color/range.zig").Fitting;
 pub const Range = @import("color/range.zig").Range;
 
 test {
