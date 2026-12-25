@@ -234,6 +234,15 @@ i7-10850H host. Values are average medians; checksums matched exactly.
 | Native CPU, dense | 48.99 ms | 23.35 ms | 2.10× |
 | Native CPU, masked | 56.38 ms | 30.10 ms | 1.87× |
 
+## Vector minimum and maximum on WebAssembly
+
+`@min` and `@max` on float vectors compile to a function call per lane on
+WebAssembly, whose own instructions treat NaN differently. The min/max scan and the
+renderer now use a comparison and `@select`. In micro-root's `relief.wasm` (Node,
+one thread, i7-10850H, 1600 x 1600), the stage with the scan went from 37.8 to
+30.7 ms and coloring from 15.9 to 13.1. The output is identical and native speed did
+not change.
+
 ## Editor integration
 
 1. Validate and fit once. Keep the input, mask, palette, custom control points
