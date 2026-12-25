@@ -153,8 +153,17 @@ fn shadeBlock(depth: color.Depth, target: color.Target, light: Light, p: Prepare
             // Height is -depth * scale; the normal is (-dh/dx, -dh/dy, 1).
             const nx = (right - left) * half;
             const ny = (below - above) * half;
-            const len = @sqrt(nx * nx + ny * ny + 1);
-            var lit = @max(0, (nx * p.light[0] + ny * p.light[1] + p.light[2]) / len);
+            const dot = nx * p.light[0] + ny * p.light[1] + p.light[2];
+            var lit: f32 = 0;
+            // A finite nonpositive dot is ambient-only, so skip sqrt and divide.
+            if (dot > 0) {
+                const len = @sqrt(nx * nx + ny * ny + 1);
+                lit = dot / len;
+            } else if (!std.math.isFinite(dot)) {
+                // Preserve the old NaN and infinity behavior for extreme inputs.
+                const len = @sqrt(nx * nx + ny * ny + 1);
+                lit = @max(0, dot / len);
+            }
             if (lit > 0 and p.casts and shadowed(depth, light.reach, light.scale, steps, ceiling, x, y, -d * light.scale)) lit = 0;
             const f = light.ambient + (1 - light.ambient) * lit;
             inline for (0..3) |c| {

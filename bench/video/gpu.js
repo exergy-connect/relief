@@ -20,7 +20,10 @@ export async function initGpu() {
     const info = await module.getCompilationInfo();
     const errors = info.messages.filter((m) => m.type === "error");
     if (errors.length) throw new Error(`shade.wgsl: ${errors.map((m) => `${m.lineNum}:${m.linePos} ${m.message}`).join("; ")}`);
-    const pipeline = device.createComputePipeline({ layout: "auto", compute: { module, entryPoint: "main" } });
+    const pipeline = {
+        shade: device.createComputePipeline({ layout: "auto", compute: { module, entryPoint: "main" } }),
+        ceiling: device.createComputePipeline({ layout: "auto", compute: { module, entryPoint: "find_ceilings" } }),
+    };
     const info2 = adapter.info ?? {};
     return { device, pipeline, name: [info2.vendor, info2.architecture, info2.description].filter(Boolean).join(" ") || "unknown adapter" };
 }
@@ -39,6 +42,8 @@ export async function shadeOnGpu(gpu, wasm, width, height, reps) {
     const { device, pipeline } = gpu;
     const count = width * height;
     const bytes = count * 4;
+    // The ceiling prepass pays off at 4K, but not in the upload/readback path at 1080p.
+    const useCeilings = bytes >= 30 * 1024 * 1024 && wasm.lightCasts() !== 0;
     const mem = () => wasm.memory.buffer;
     const reach = wasm.lightReach();
     const depth = device.createBuffer({ size: bytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
@@ -47,12 +52,17 @@ export async function shadeOnGpu(gpu, wasm, width, height, reps) {
     const shaded = device.createBuffer({ size: bytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
     const readback = device.createBuffer({ size: bytes, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
     const params = device.createBuffer({ size: 48, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const ceilingBuffer = device.createBuffer({
+        size: Math.ceil(width / 32) * Math.ceil(height / 32) * 4,
+        usage: GPUBufferUsage.STORAGE,
+    });
     try {
         const toward = new Float32Array(mem(), wasm.towardAt(), 3);
         const values = new ArrayBuffer(48);
         const view = new DataView(values);
         [width, height, reach, wasm.lightCasts()].forEach((v, i) => view.setUint32(4 * i, v, true));
-        [wasm.lightScale(), wasm.lightAmbient(), toward[0], toward[1], toward[2]].forEach((v, i) => view.setFloat32(16 + 4 * i, v, true));
+        const lightParams = [wasm.lightScale(), wasm.lightAmbient(), toward[0], toward[1], toward[2], useCeilings ? 1 : 0];
+        lightParams.forEach((v, i) => view.setFloat32(16 + 4 * i, v, true));
         device.queue.writeBuffer(params, 0, values);
         device.queue.writeBuffer(steps, 0, new Float32Array(mem(), wasm.stepsAt(), (reach + 1) * 4));
         const upload = () => {
@@ -60,13 +70,24 @@ export async function shadeOnGpu(gpu, wasm, width, height, reps) {
             device.queue.writeBuffer(colors, 0, new Uint8Array(mem(), wasm.checkAt(), bytes));
         };
         const group = device.createBindGroup({
-            layout: pipeline.getBindGroupLayout(0),
-            entries: [depth, colors, steps, shaded, params].map((buffer, binding) => ({ binding, resource: { buffer } })),
+            layout: pipeline.shade.getBindGroupLayout(0),
+            entries: [depth, colors, steps, shaded, params, ceilingBuffer].map((buffer, binding) => ({ binding, resource: { buffer } })),
+        });
+        const ceilingGroup = device.createBindGroup({
+            layout: pipeline.ceiling.getBindGroupLayout(0),
+            entries: [depth, steps, ceilingBuffer, params].map((buffer, i) => ({ binding: i + 6, resource: { buffer } })),
         });
         const dispatch = (copy) => {
             const encoder = device.createCommandEncoder();
+            if (useCeilings) {
+                const ceilingPass = encoder.beginComputePass();
+                ceilingPass.setPipeline(pipeline.ceiling);
+                ceilingPass.setBindGroup(0, ceilingGroup);
+                ceilingPass.dispatchWorkgroups(Math.ceil(width / 32), Math.ceil(height / 32));
+                ceilingPass.end();
+            }
             const pass = encoder.beginComputePass();
-            pass.setPipeline(pipeline);
+            pass.setPipeline(pipeline.shade);
             pass.setBindGroup(0, group);
             pass.dispatchWorkgroups(Math.ceil(width / 8), Math.ceil(height / 8));
             pass.end();
@@ -98,7 +119,7 @@ export async function shadeOnGpu(gpu, wasm, width, height, reps) {
         }
         return { pixels: result, compute: median(compute), round: median(round) };
     } finally {
-        for (const b of [depth, colors, steps, shaded, readback, params]) b.destroy();
+        for (const b of [depth, colors, steps, shaded, readback, params, ceilingBuffer]) b.destroy();
     }
 }
 
