@@ -247,8 +247,8 @@ not change.
 
 On 2026-12-25, the fixed linear color path gained a WASM SIMD implementation
 that estimates palette indices in four `f32` lanes. Lanes near a palette
-rounding boundary use the exact `f64` sampler; mappings whose bounds or span do
-not round-trip exactly through `f32` keep the existing path. This uses the
+rounding boundary use the exact `f64` sampler; mappings whose near bound is more
+than 8 spans from zero keep the existing path. This uses the
 WASM SIMD four-lane `f32` width instead of the two-lane `f64` width.
 
 Chrome 158 headless with SwiftShader, Intel Core i7-10850H, Zig 0.17.1
@@ -266,6 +266,21 @@ for both benchmark images and 12,293 inputs around every palette threshold,
 range edges, and exceptional values. It also checked masked forward and reverse
 mapping against the scalar reference. These headless SwiftShader timings measure
 WASM CPU work, not iPhone GPU performance.
+
+At first the path also required bounds and a span that are exact in `f32`, and
+other mappings fell through to the scalar loop. Few fitted ranges are exact: one
+of three photographs was. The bound now covers the rounding instead, and what it
+rejects takes the general vector path. Coloring in the relief engine, Node, one
+thread, i7-10850H, percentile ranges, medians of 8, identical output:
+
+| Picture | Before this path | Exact ranges only | Now |
+|---|---:|---:|---:|
+| 1200 × 900 | 5.5 ms | 10.9 ms | 4.5 ms |
+| 1600 × 1600 | 13.4 ms | 26.3 ms | 11.0 ms |
+| 1200 × 675, exact range | 4.1 ms | 3.4 ms | 3.4 ms |
+
+Compiled to WebAssembly, 16.4 million pixels over 4,000 random ranges matched
+scalar `palette.sample`, half of them on or next to a palette threshold.
 
 ## Editor integration
 
