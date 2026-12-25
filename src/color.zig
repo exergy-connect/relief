@@ -225,7 +225,10 @@ const Render = struct {
                 const bytes: @Vector(n, u8) = flags[i..][0..n].*;
                 valid = valid & (bytes != @as(@Vector(n, u8), @splat(0)));
             }
-            const d = @min(b, @max(a, @as(V, @floatCast(@select(f32, valid, z, @as(F, @splat(0)))))));
+            const wide: V = @floatCast(@select(f32, valid, z, @as(F, @splat(0))));
+            // Not @min and @max, which are slow on WebAssembly (see range.zig).
+            const above = @select(f64, wide > a, wide, a);
+            const d = @select(f64, above < b, above, b);
             const u = (d - a) / (b - a);
             const t = switch (mode) {
                 .linear => u,

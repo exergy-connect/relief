@@ -238,8 +238,12 @@ fn summarize(samples: Samples, first: usize, last: usize) Stats {
             if (samples.positive) keep = keep & (v > @as(V, @splat(0)));
             if (flags) |f| keep = keep & (@as(Mask, f[i..][0..n].*) != @as(Mask, @splat(0)));
             stats.count += @popCount(@as(@Int(.unsigned, n), @bitCast(keep)));
-            lo = @min(lo, @select(f32, keep, v, inf));
-            hi = @max(hi, @select(f32, keep, v, -inf));
+            // Not @min and @max: WebAssembly's own treat NaN differently, so the
+            // compiler calls a function for each lane. No lane is NaN here.
+            const low = @select(f32, keep, v, inf);
+            const high = @select(f32, keep, v, -inf);
+            lo = @select(f32, low < lo, low, lo);
+            hi = @select(f32, high > hi, high, hi);
         }
         stats.min = @min(stats.min, @reduce(.Min, lo));
         stats.max = @max(stats.max, @reduce(.Max, hi));
