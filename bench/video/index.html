@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>relief-video benchmark</title>
+  <link rel="icon" href="data:,">
+  <style>
+    :root { color-scheme: light dark; font: 16px system-ui, sans-serif; }
+    body { max-width: 56rem; margin: 2rem auto; padding: 0 1rem; }
+    main { display: grid; gap: 1rem; }
+    .controls { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; }
+    canvas { display: block; width: 100%; height: auto; background: #111; }
+    table { border-collapse: collapse; font-variant-numeric: tabular-nums; }
+    th, td { padding: .25rem .6rem; text-align: right; border-bottom: 1px solid #8884; }
+    th:first-child, td:first-child { text-align: left; }
+    .wide { overflow-x: auto; }
+    button, select { font: inherit; padding: .45rem .7rem; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>relief-video benchmark</h1>
+    <p id="status">Loading WASM…</p>
+    <div class="controls">
+      <label for="size">Frame</label>
+      <select id="size">
+        <option value="1080p">1920 × 1080</option>
+        <option value="4k">3840 × 2160</option>
+      </select>
+      <button id="run" disabled>Run benchmark</button>
+    </div>
+    <div class="wide">
+      <table id="results" hidden>
+        <thead><tr><th>Clip</th><th>Full, ms</th><th>Key frames, ms</th><th>Speedup</th><th>Key-frame p95</th><th>Key frames</th><th>Redrawn</th><th>Checksum</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <h2>Shading on WebGPU</h2>
+    <p id="gpu-status">Times the shading and cast shadows of each clip's first full frame in WASM and on WebGPU, then coloring as well, with WebGPU drawing straight to the canvas below. The last two columns give the upload-and-readback path, then the drawing path. WebGPU needs a secure context: serve over HTTPS, or open it from 127.0.0.1.</p>
+    <div class="controls"><button id="gpu-run" disabled>Run WebGPU shading</button></div>
+    <div class="wide">
+      <table id="gpu-results" hidden>
+        <thead><tr><th>Clip</th><th>WASM shading, ms</th><th>WebGPU shading compute, ms</th><th>With color upload and readback, ms</th><th>WASM color and shade, ms</th><th>WebGPU color, shade and draw, ms</th><th>Channels off by more than 1</th><th>Largest difference</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <canvas id="gpu-canvas" hidden></canvas>
+    <canvas id="canvas" hidden></canvas>
+  </main>
+  <script type="module" src="./main.js"></script>
+</body>
+</html>
