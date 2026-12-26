@@ -68,6 +68,7 @@ export fn start(mode_index: u32) i32 {
     sequence = null;
     sequence = video.Video.init(alloc, width, height, &palette, light, .{
         .key_interval = if (mode == .full) 1 else 15,
+        .cache_shading = mode != .full,
     }) catch return 2;
     @memset(pixels, .{ 0, 0, 0, 0 });
     return 0;
@@ -214,4 +215,60 @@ export fn lightReach() u32 {
 
 export fn lightCasts() u32 {
     return @intFromBool(light.shadows and light.reach > 0 and light.elevation < 90);
+}
+
+// For WebGPU coloring: the palette and, for the current mapping, the smallest
+// f32 depth past each palette step. Linear, unreversed mappings only.
+
+var thresholds: [4095]f32 = undefined;
+var palette_words: [4096]u32 = undefined;
+
+fn paletteIndex(m: c.Mapping, d: f32) usize {
+    return @intFromFloat(m.position(d) * 4095 + 0.5);
+}
+
+/// f32 bits in numeric order, and back.
+fn ordered(x: f32) u32 {
+    const b: u32 = @bitCast(x);
+    return if (b >> 31 != 0) ~b else b | 0x80000000;
+}
+
+fn unordered(k: u32) f32 {
+    return @bitCast(if (k >> 31 != 0) k & 0x7fffffff else ~k);
+}
+
+export fn gpuColorTable() i32 {
+    const s = if (sequence) |*v| v else return 1;
+    const m = s.mapping;
+    if (m.transfer != .linear or m.constant or m.reverse) return 2;
+    const near: f32 = @floatCast(m.near);
+    const far: f32 = @floatCast(m.far);
+    if (paletteIndex(m, near) != 0 or paletteIndex(m, far) != 4095) return 3;
+    for (&thresholds, 0..) |*t, i| {
+        var low = ordered(near);
+        var high = ordered(far);
+        while (high - low > 1) {
+            const middle = low + (high - low) / 2;
+            if (paletteIndex(m, unordered(middle)) > i) high = middle else low = middle;
+        }
+        t.* = unordered(high);
+    }
+    for (&palette_words, 0..) |*word, i| {
+        const rgb = palette.table[i];
+        word.* = @as(u32, rgb[0]) | @as(u32, rgb[1]) << 8 | @as(u32, rgb[2]) << 16 | 0xff000000;
+    }
+    return 0;
+}
+
+export fn thresholdsAt() u32 {
+    return @intCast(@intFromPtr(&thresholds));
+}
+
+export fn paletteAt() u32 {
+    return @intCast(@intFromPtr(&palette_words));
+}
+
+export fn invalidColor() u32 {
+    const s = if (sequence) |*v| v else return 0;
+    return @bitCast(s.mapping.invalid);
 }

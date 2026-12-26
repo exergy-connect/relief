@@ -1,5 +1,5 @@
 import { clips, load, measure, pixels, sizes } from "./cases.js";
-import { compare, initGpu, shadeOnGpu } from "./gpu.js";
+import { compare, drawOnGpu, initGpu, shadeOnGpu } from "./gpu.js";
 
 const status = document.querySelector("#status");
 const table = document.querySelector("#results");
@@ -71,7 +71,20 @@ const gpuTable = document.querySelector("#gpu-results");
 const gpuRows = gpuTable.querySelector("tbody");
 const gpuButton = document.querySelector("#gpu-run");
 const Clip = { still: 0, object: 1, ripple: 2, pan: 3, cut: 4, noise: 5 };
+const gpuCanvas = document.querySelector("#gpu-canvas");
 let gpu;
+let gpuContext;
+
+function medianOf(run, count) {
+    const times = [];
+    for (let k = 0; k < count; k++) {
+        const start = performance.now();
+        run();
+        times.push(performance.now() - start);
+    }
+    times.sort((a, b) => a - b);
+    return times[times.length >> 1];
+}
 
 function must(code, what) {
     if (code !== 0) throw new Error(`${what} failed (${code})`);
@@ -86,6 +99,11 @@ async function runGpu() {
         gpu ??= await initGpu();
         const wasm = modules[0];
         const [width, height] = sizes[sizeSelect.value];
+        gpuCanvas.width = width;
+        gpuCanvas.height = height;
+        gpuCanvas.hidden = false;
+        gpuContext ??= gpuCanvas.getContext("webgpu");
+        gpuContext.configure({ device: gpu.device, format: gpu.format, alphaMode: "opaque" });
         for (const [i, item] of clips.entries()) {
             gpuStatus.textContent = `${i + 1} of ${clips.length}: ${item.name} on ${gpu.name}`;
             await painted();
@@ -95,16 +113,19 @@ async function runGpu() {
             must(wasm.process(), "process");
             must(wasm.colorOnly(), "colorOnly");
             must(wasm.gpuTable(), "gpuTable");
-            const cpu = [];
-            for (let k = 0; k < 5; k++) {
-                const start = performance.now();
+            must(wasm.gpuColorTable(), "gpuColorTable");
+            const shadeCpu = medianOf(() => must(wasm.shadeOnly(), "shadeOnly"), 5);
+            const bothCpu = medianOf(() => {
+                must(wasm.colorOnly(), "colorOnly");
                 must(wasm.shadeOnly(), "shadeOnly");
-                cpu.push(performance.now() - start);
-            }
-            cpu.sort((a, b) => a - b);
+            }, 5);
             const result = await shadeOnGpu(gpu, wasm, width, height, 10);
-            const { far, most } = compare(result.pixels, pixels(wasm, width, height));
-            const cells = [item.name, cpu[2].toFixed(1), result.compute.toFixed(2), result.round.toFixed(1), far, most];
+            const drawn = await drawOnGpu(gpu, wasm, width, height, 10, gpuContext);
+            const want = pixels(wasm, width, height);
+            const a = compare(result.pixels, want);
+            const b = compare(drawn.pixels, want);
+            const cells = [item.name, shadeCpu.toFixed(1), result.compute.toFixed(2), result.round.toFixed(1),
+                bothCpu.toFixed(1), drawn.draw.toFixed(1), `${a.far} / ${b.far}`, `${a.most} / ${b.most}`];
             const row = gpuRows.insertRow();
             for (const cell of cells) row.insertCell().textContent = cell;
         }

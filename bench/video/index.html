@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>relief-video benchmark</title>
+  <link rel="icon" href="data:,">
   <style>
     :root { color-scheme: light dark; font: 16px system-ui, sans-serif; }
     body { max-width: 56rem; margin: 2rem auto; padding: 0 1rem; }
@@ -36,14 +37,15 @@
       </table>
     </div>
     <h2>Shading on WebGPU</h2>
-    <p id="gpu-status">Times the shading and cast shadows of each clip's first full frame in WASM and on WebGPU. WebGPU needs a secure context: serve over HTTPS, or open it from 127.0.0.1.</p>
+    <p id="gpu-status">Times the shading and cast shadows of each clip's first full frame in WASM and on WebGPU, then coloring as well, with WebGPU drawing straight to the canvas below. The last two columns give the upload-and-readback path, then the drawing path. WebGPU needs a secure context: serve over HTTPS, or open it from 127.0.0.1.</p>
     <div class="controls"><button id="gpu-run" disabled>Run WebGPU shading</button></div>
     <div class="wide">
       <table id="gpu-results" hidden>
-        <thead><tr><th>Clip</th><th>WASM, ms</th><th>WebGPU compute, ms</th><th>With upload and readback, ms</th><th>Channels off by more than 1</th><th>Largest difference</th></tr></thead>
+        <thead><tr><th>Clip</th><th>WASM shading, ms</th><th>WebGPU shading compute, ms</th><th>With color upload and readback, ms</th><th>WASM color and shade, ms</th><th>WebGPU color, shade and draw, ms</th><th>Channels off by more than 1</th><th>Largest difference</th></tr></thead>
         <tbody></tbody>
       </table>
     </div>
+    <canvas id="gpu-canvas" hidden></canvas>
     <canvas id="canvas" hidden></canvas>
   </main>
   <script type="module" src="./main.js"></script>

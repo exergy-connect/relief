@@ -12,7 +12,7 @@ struct Params {
     ly: f32,
     lz: f32,
     use_ceilings: f32,
-    pad1: f32,
+    invalid: u32,
     pad2: f32,
 }
 
@@ -81,16 +81,10 @@ fn at(x: i32, y: i32) -> f32 {
     return depth[u32(y) * p.width + u32(x)];
 }
 
-@compute @workgroup_size(8, 8)
-fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    if (id.x >= p.width || id.y >= p.height) {
-        return;
-    }
-    let i = id.y * p.width + id.x;
-    let c = colors[i];
+// Shade the colored pixel `c` at `id`; transparent pixels stay as they are.
+fn shade_pixel(id: vec2<u32>, c: u32) -> u32 {
     if ((c >> 24u) == 0u) {
-        shaded[i] = c;
-        return;
+        return c;
     }
     let w = i32(p.width);
     let h = i32(p.height);
@@ -135,5 +129,72 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let r = u32(floor(f32(c & 255u) * f + 0.5));
     let g = u32(floor(f32((c >> 8u) & 255u) * f + 0.5));
     let b = u32(floor(f32((c >> 16u) & 255u) * f + 0.5));
-    shaded[i] = r | (g << 8u) | (b << 16u) | (c & 0xff000000u);
+    return r | (g << 8u) | (b << 16u) | (c & 0xff000000u);
+}
+
+// Shade colors that the CPU uploaded.
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= p.width || id.y >= p.height) {
+        return;
+    }
+    let i = id.y * p.width + id.x;
+    shaded[i] = shade_pixel(id.xy, colors[i]);
+}
+
+// Color on the GPU too, so only depths are uploaded. `thresholds[j]` is the
+// smallest f32 depth whose palette index exceeds j under the CPU's mapping,
+// from the module's gpuColorTable, so the index is the count of thresholds at
+// or below the depth: the same index the CPU picks.
+@group(0) @binding(10) var<storage, read> thresholds: array<f32, 4095>;
+@group(0) @binding(11) var<storage, read> palette: array<u32, 4096>;
+
+fn color_of(d: f32) -> u32 {
+    // Nonfinite depths take the mapping's invalid color.
+    if (!(d == d) || abs(d) > 3.402823466e+38) {
+        return p.invalid;
+    }
+    var lo = 0u;
+    var hi = 4095u;
+    loop {
+        if (lo >= hi) { break; }
+        let mid = (lo + hi) / 2u;
+        if (thresholds[mid] <= d) { lo = mid + 1u; } else { hi = mid; }
+    }
+    return palette[lo];
+}
+
+@compute @workgroup_size(8, 8)
+fn color_and_shade(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= p.width || id.y >= p.height) {
+        return;
+    }
+    let i = id.y * p.width + id.x;
+    shaded[i] = shade_pixel(id.xy, color_of(depth[i]));
+}
+
+// Draw the shaded pixels to the canvas with one full-screen triangle.
+@group(0) @binding(12) var<storage, read> picture: array<u32>;
+@group(0) @binding(13) var<uniform> picture_params: Params;
+
+struct VertexOut {
+    @builtin(position) position: vec4<f32>,
+}
+
+@vertex
+fn fullscreen(@builtin(vertex_index) vertex: u32) -> VertexOut {
+    var positions = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0),
+    );
+    var out: VertexOut;
+    out.position = vec4<f32>(positions[vertex], 0.0, 1.0);
+    return out;
+}
+
+@fragment
+fn present(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    let at = vec2<u32>(position.xy);
+    return vec4<f32>(unpack4x8unorm(picture[at.y * picture_params.width + at.x]).rgb, 1.0);
 }

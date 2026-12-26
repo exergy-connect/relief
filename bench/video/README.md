@@ -5,10 +5,13 @@ compiled to WebAssembly, in a browser or in Node. It compares two modes on the
 same 30-frame synthetic clips:
 
 - **Full:** every frame fits the range, colors the whole picture and shades it,
-  with cast shadows (`key_interval = 1`).
+  with cast shadows (`key_interval = 1`, `cache_shading = false`).
 - **Key frames:** a key frame every 15 frames, or sooner when too much changes.
   Frames in between keep the key frame's range and redraw only the 32 × 32
-  tiles whose output can change.
+  tiles whose output can change. Shading depends only on depths, so each
+  pixel's brightness is kept between frames: a key frame recolors everything
+  with its new range but reshades only the tiles whose depths can have
+  changed. The `Redrawn` column counts those reshaded tiles.
 
 Before it times a clip, it checks every key-frame-mode picture against a full
 render and full shading with the same mapping. They must match byte for byte.
@@ -29,7 +32,17 @@ benchmark**.
 The page's second button, **Run WebGPU shading**, takes each clip's first
 frame, colored by WASM, and shades it three ways: WASM `shade.apply`, a WebGPU
 compute shader ([shade.wgsl](shade.wgsl)) alone, and the shader with uploading
-the depths and colors and reading the picture back. It needs a browser with
+the depths and colors and reading the picture back. It then times coloring as
+well: WASM coloring and shading, against WebGPU uploading only the depths,
+coloring and shading them (`color_and_shade`) and drawing the result straight
+to the canvas, with no readback. One more frame is read back for the check
+only. The last two columns give the readback path, then the drawing path.
+
+GPU coloring is exact: the module's `gpuColorTable` finds, for the CPU's
+mapping, the smallest `f32` depth past each of the 4,095 palette steps, and the
+shader's palette index is the number of those thresholds at or below the
+depth. It handles linear, unreversed mappings, which is what `relief.video`
+fits by default; the page reports an error for others. It needs a browser with
 WebGPU (Chrome or Edge 113+, Safari 26+) and a secure context: `127.0.0.1`
 works, and another device needs HTTPS (see [the WebGPU
 benchmark](../webgpu/README.md)).
@@ -63,6 +76,20 @@ all six 1080p and 4K clip checks; the 4K mismatch counts and maximum channel
 differences were identical to the original shader. Timings are medians from
 this host; use the benchmark on the target GPU before drawing conclusions for
 other hardware.
+
+### Checking without a GPU
+
+Both WebGPU paths were run in headless Chrome 160 with SwiftShader, the
+software GPU, from a clean checkout. All six 1080p clips matched the CPU
+pictures byte for byte on both paths, and neither page logged an error.
+SwiftShader runs on the CPU, so its timings say nothing about a real GPU.
+Canvas drawing needs its Vulkan backend:
+
+```sh
+chrome --headless=new --no-sandbox --enable-unsafe-webgpu \
+  --enable-unsafe-swiftshader --use-webgpu-adapter=swiftshader \
+  --use-angle=swiftshader --enable-features=Vulkan --use-vulkan=swiftshader
+```
 
 ## WASM shading on the CPU
 
@@ -128,17 +155,22 @@ share of tiles it redrew, key frames counted in full.
 ## Results
 
 Node 22.24 on the shared cloud host where the benchmark was written, 1920 ×
-1080, mean ms per frame, one run. Full frames varied from about 165 to 255 ms
-between runs on this host, so compare runs on a quiet machine.
+1080, mean ms per frame, one run from a clean checkout with cached shading.
+Full frames varied from about 130 to 265 ms between runs on this host, so
+compare runs on a quiet machine. The key-frame 95th percentile is the key
+frames' own cost: they now recolor and reshade only what changed.
 
-| Clip | Full | Key frames | Speedup | Key frames taken | Tiles redrawn |
-|---|---:|---:|---:|---:|---:|
-| Still | 216.2 | 14.1 | 15.3× | 2 | 7% |
-| Moving object | 243.9 | 19.8 | 12.3× | 2 | 9% |
-| Ripple in a quarter | 255.3 | 101.0 | 2.5× | 2 | 38% |
-| Pan | 201.9 | 252.3 | 0.8× | 30 | 100% |
-| Scene cut | 199.4 | 32.6 | 6.1× | 3 | 13% |
-| Noise | 193.9 | 169.2 | 1.1× | 30 | 100% |
+| Clip | Full | Key frames | Speedup | Key-frame p95 | Key frames taken | Tiles reshaded |
+|---|---:|---:|---:|---:|---:|---:|
+| Still | 246.6 | 13.2 | 18.7× | 54.7 | 2 | 3% |
+| Moving object | 263.7 | 24.3 | 10.9× | 82.0 | 2 | 6% |
+| Ripple in a quarter | 244.8 | 98.5 | 2.5× | 144.5 | 2 | 36% |
+| Pan | 156.5 | 161.8 | 1.0× | 173.8 | 30 | 100% |
+| Scene cut | 169.8 | 20.1 | 8.4× | 147.6 | 3 | 9% |
+| Noise | 131.9 | 134.1 | 1.0× | 137.0 | 30 | 100% |
+
+Before shading was cached, the key-frame 95th percentile was about 160 to
+170 ms on both the still and the moving-object clips, as much as a full frame.
 
 Pan and noise change every tile, so every frame is a key frame. The first
 version took about 870 ms for a full frame and about 95 ms for an unchanged

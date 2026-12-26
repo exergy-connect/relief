@@ -204,7 +204,9 @@ The shared [preview](examples/preview.zig) writes `transfer-*.ppm` files.
 
 `relief.shade.apply` shades a colored picture in place from its depths:
 directional light, and shadows cast along the light up to `reach` pixels. Any
-rectangle shades to the same bytes as the whole frame.
+rectangle shades to the same bytes as the whole frame. `shade.factorsInto` stores each
+pixel's brightness instead, and `shade.applyFactors` shades a picture colored
+with any mapping to the same bytes.
 
 `relief.video.Video` processes depth video with key frames. A key frame fits
 the range, colors and shades everything. Frames in between keep that range and

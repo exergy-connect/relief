@@ -25,6 +25,10 @@ pub const Options = struct {
     /// Start a key frame when changed depths outside the range exceed this
     /// share of all pixels.
     max_clipped: f32 = 0.02,
+    /// Keep shading between frames, so key frames recolor everything but
+    /// reshade only tiles whose depths can have changed. False reshades every
+    /// tile of a key frame, as a plain full render does.
+    cache_shading: bool = true,
     range: color.Range = .{ .percentile = .{ .low = 0.01, .high = 0.99 } },
     transfer: color.Transfer = .linear,
 };
@@ -34,7 +38,8 @@ pub const Reason = enum { first, interval, redrawn, clipped, none, forced };
 pub const Frame = struct {
     key: bool,
     reason: Reason,
-    /// Tiles colored and shaded this frame.
+    /// Tiles whose shading was worked out again. Key frames recolor every
+    /// tile but reshade only those whose depths can have changed.
     drawn: usize,
     tiles: usize,
 };
@@ -51,6 +56,7 @@ pub const Video = struct {
     previous: []f32,
     changed: []bool,
     dirty: []bool,
+    factors: []f32,
     mapping: color.Mapping = .{ .near = 0, .far = 1 },
     since_key: u32 = 0,
     started: bool = false,
@@ -67,6 +73,8 @@ pub const Video = struct {
         const changed = try allocator.alloc(bool, columns * rows);
         errdefer allocator.free(changed);
         const dirty = try allocator.alloc(bool, columns * rows);
+        errdefer allocator.free(dirty);
+        const factors = try allocator.alloc(f32, count);
         return .{
             .allocator = allocator,
             .width = width,
@@ -79,6 +87,7 @@ pub const Video = struct {
             .previous = previous,
             .changed = changed,
             .dirty = dirty,
+            .factors = factors,
         };
     }
 
@@ -86,6 +95,7 @@ pub const Video = struct {
         self.allocator.free(self.previous);
         self.allocator.free(self.changed);
         self.allocator.free(self.dirty);
+        self.allocator.free(self.factors);
         self.* = undefined;
     }
 
@@ -101,37 +111,54 @@ pub const Video = struct {
         if (depth.width != self.width or depth.height != self.height or
             target.width != self.width or target.height != self.height) return error.ShapeMismatch;
         const tiles = self.columns * self.rows;
-        var reason: Reason = if (!self.started) .first else if (self.force) .forced else if (self.since_key + 1 >= self.options.key_interval) .interval else .none;
+        const first = !self.started;
+        var reason: Reason = if (first) .first else if (self.force) .forced else if (self.since_key + 1 >= self.options.key_interval) .interval else .none;
+        // Shading depends only on depths, so even a key frame reshades only
+        // the tiles whose depths can have changed, unless that is unknown.
+        var every = first;
         var drawn: usize = 0;
-        if (reason == .none) {
+        if (!first) {
             const total: f32 = @floatFromInt(self.width * self.height);
             if (self.findChanges(depth)) |clipped| {
-                if (@as(f32, @floatFromInt(clipped)) > self.options.max_clipped * total) reason = .clipped;
-            } else reason = .redrawn;
-            if (reason == .none) {
+                if (reason == .none and @as(f32, @floatFromInt(clipped)) > self.options.max_clipped * total) reason = .clipped;
                 drawn = self.grow();
-                if (@as(f32, @floatFromInt(drawn)) > self.options.max_redrawn * @as(f32, @floatFromInt(tiles))) reason = .redrawn;
+                if (reason == .none and @as(f32, @floatFromInt(drawn)) > self.options.max_redrawn * @as(f32, @floatFromInt(tiles))) reason = .redrawn;
+            } else {
+                every = true;
+                if (reason == .none) reason = .redrawn;
             }
+        }
+        const all = color.Rect{ .x = 0, .y = 0, .width = self.width, .height = self.height };
+        const factors = shade.Factors{ .data = self.factors, .width = self.width, .height = self.height, .stride = self.width };
+        if (reason != .none and !self.options.cache_shading) every = true;
+        if (every) {
+            drawn = tiles;
+            try shade.factorsInto(depth, factors, self.light, all);
         }
         if (reason != .none) {
             const fit = try color.fitWithTransfer(depth, null, self.options.range, self.options.transfer);
             self.mapping = fit.mapping;
+            if (!every) try self.redraw(depth, null, factors);
             try color.renderInto(depth, null, target, self.mapping, self.palette);
-            try shade.apply(depth, target, self.light, .{ .x = 0, .y = 0, .width = self.width, .height = self.height });
-            for (0..self.height) |y| @memcpy(self.previous[y * self.width ..][0..self.width], depth.row(y));
-            self.started = true;
-            self.force = false;
-            self.since_key = 0;
-            return .{ .key = true, .reason = reason, .drawn = tiles, .tiles = tiles };
+            try shade.applyFactors(target, factors, all);
+        } else {
+            try self.redraw(depth, target, factors);
         }
-        try self.redraw(depth, target);
-        for (0..self.rows) |ty| for (0..self.columns) |tx| {
+        if (every) {
+            for (0..self.height) |y| @memcpy(self.previous[y * self.width ..][0..self.width], depth.row(y));
+        } else for (0..self.rows) |ty| for (0..self.columns) |tx| {
             if (!self.changed[ty * self.columns + tx]) continue;
             const r = self.tileRect(tx, ty);
             for (r.y..r.y + r.height) |y| @memcpy(self.previous[y * self.width + r.x ..][0..r.width], depth.row(y)[r.x..][0..r.width]);
         };
-        self.since_key += 1;
-        return .{ .key = false, .reason = .none, .drawn = drawn, .tiles = tiles };
+        self.started = true;
+        if (reason == .none) {
+            self.since_key += 1;
+        } else {
+            self.force = false;
+            self.since_key = 0;
+        }
+        return .{ .key = reason != .none, .reason = reason, .drawn = drawn, .tiles = tiles };
     }
 
     fn tileRect(self: *const Video, tx: usize, ty: usize) color.Rect {
@@ -203,8 +230,9 @@ pub const Video = struct {
         return count;
     }
 
-    /// Color and shade dirty tiles, joining neighbors in a row into one rectangle.
-    fn redraw(self: *Video, depth: color.Depth, target: color.Target) !void {
+    /// Reshade dirty tiles, joining neighbors in a row into one rectangle, and
+    /// with a target, color and shade them there.
+    fn redraw(self: *Video, depth: color.Depth, target: ?color.Target, factors: shade.Factors) !void {
         const t = self.options.tile;
         for (0..self.rows) |ty| {
             var tx: usize = 0;
@@ -217,8 +245,11 @@ pub const Video = struct {
                 while (tx < self.columns and self.dirty[ty * self.columns + tx]) tx += 1;
                 const top = self.tileRect(first, ty);
                 const r = color.Rect{ .x = first * t, .y = top.y, .width = @min(self.width, tx * t) - first * t, .height = top.height };
-                try color.renderInto(try depth.subview(r), null, try target.subview(r), self.mapping, self.palette);
-                try shade.apply(depth, target, self.light, r);
+                try shade.factorsInto(depth, factors, self.light, r);
+                if (target) |out| {
+                    try color.renderInto(try depth.subview(r), null, try out.subview(r), self.mapping, self.palette);
+                    try shade.applyFactors(out, factors, r);
+                }
             }
         }
     }
@@ -257,6 +288,24 @@ test "every frame matches a full render with the same mapping" {
     }
     try t.expectEqual(3, keys);
     try t.expect(partial > 10);
+}
+
+test "a key frame over unchanged depths reshades nothing" {
+    const t = std.testing;
+    var depths: [64]f32 = undefined;
+    for (&depths, 0..) |*d, i| d.* = @floatFromInt(1 + i % 4);
+    var pixels: [64]color.Pixel = undefined;
+    const palette = color.Palette.init(.grayscale);
+    var video = try Video.init(t.allocator, 8, 8, &palette, .{}, .{ .tile = 4, .key_interval = 2 });
+    defer video.deinit();
+    const depth = color.Depth{ .data = &depths, .width = 8, .height = 8, .stride = 8 };
+    const target = color.Target{ .data = &pixels, .width = 8, .height = 8, .stride = 8 };
+    _ = try video.frame(depth, target);
+    _ = try video.frame(depth, target);
+    const key = try video.frame(depth, target);
+    try t.expect(key.key);
+    try t.expectEqual(.interval, key.reason);
+    try t.expectEqual(0, key.drawn);
 }
 
 test "an unchanged frame redraws nothing" {
