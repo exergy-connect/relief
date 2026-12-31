@@ -6,6 +6,7 @@
 //! shading the whole frame, which is what lets `video` redraw only the tiles
 //! that changed.
 const std = @import("std");
+const builtin = @import("builtin");
 const color = @import("color.zig");
 
 pub const Light = struct {
@@ -138,15 +139,9 @@ fn shadeBlock(depth: color.Depth, target: color.Target, light: Light, p: Prepare
     var buffer: [block]f32 = undefined;
     const factors = buffer[0..rect.width];
     for (rect.y..rect.y + rect.height) |y| {
-        const out = target.row(y)[rect.x..][0..rect.width];
-        const depths = depth.row(y)[rect.x..][0..rect.width];
+        // Where the depth is nonfinite the factor is 1, which keeps the color.
         factorRow(depth, light, p, steps, ceiling, rect.x, y, factors);
-        for (out, depths, factors) |*px, d, f| {
-            if (!std.math.isFinite(d) or px[3] == 0) continue;
-            inline for (0..3) |c| {
-                px[c] = @intFromFloat(@round(@as(f32, @floatFromInt(px[c])) * f));
-            }
-        }
+        darken(target.row(y)[rect.x..][0..rect.width], factors);
     }
 }
 
@@ -287,15 +282,75 @@ pub fn applyFactors(target: color.Target, factors: Factors, rect: color.Rect) !v
     if (factors.width != target.width or factors.height != target.height) return error.ShapeMismatch;
     _ = try target.subview(rect);
     for (rect.y..rect.y + rect.height) |y| {
-        const out = target.row(y)[rect.x..][0..rect.width];
-        const fs = factors.row(y)[rect.x..][0..rect.width];
-        for (out, fs) |*px, f| {
-            if (px[3] == 0) continue;
-            inline for (0..3) |c| {
-                px[c] = @intFromFloat(@round(@as(f32, @floatFromInt(px[c])) * f));
-            }
-        }
+        darken(target.row(y)[rect.x..][0..rect.width], factors.row(y)[rect.x..][0..rect.width]);
     }
+}
+
+/// Multiply the colors of `pixels` by `factors`, from 0 to 1, rounding halves
+/// up. Alpha stays, and so do pixels without any.
+fn darken(pixels: [][4]u8, factors: []const f32) void {
+    var i: usize = 0;
+    if (comptime builtin.cpu.arch.endian() == .little) if (std.simd.suggestVectorLength(f32)) |n| {
+        const U = @Vector(n, u32);
+        const F = @Vector(n, f32);
+        while (i + n <= pixels.len) : (i += n) {
+            const bytes = std.mem.sliceAsBytes(pixels[i..][0..n])[0 .. 4 * n];
+            const old: U = @bitCast(@as(@Vector(4 * n, u8), bytes.*));
+            const f: F = factors[i..][0..n].*;
+            const alpha = old & @as(U, @splat(0xff00_0000));
+            var new = alpha;
+            inline for (.{ 0, 8, 16 }) |shift| {
+                const value: @Vector(n, i32) = @intCast((old >> @splat(shift)) & @as(U, @splat(255)));
+                const exact = @as(F, @floatFromInt(value)) * f;
+                // Adding 0.5 first would round some values just below a half up.
+                const whole: @Vector(n, i32) = @intFromFloat(exact);
+                const up = exact - @as(F, @floatFromInt(whole)) >= @as(F, @splat(0.5));
+                const rounded: @Vector(n, u8) = @intCast(whole + @as(@Vector(n, i32), @intFromBool(up)));
+                new |= @as(U, rounded) << @splat(shift);
+            }
+            const kept: U = @select(u32, alpha == @as(U, @splat(0)), old, new);
+            bytes.* = @as(@Vector(4 * n, u8), @bitCast(kept));
+        }
+    };
+    for (pixels[i..], factors[i..]) |*px, f| {
+        if (px[3] == 0) continue;
+        inline for (0..3) |c| px[c] = darkened(px[c], f);
+    }
+}
+
+fn darkened(value: u8, factor: f32) u8 {
+    return @intFromFloat(@round(@as(f32, @floatFromInt(value)) * factor));
+}
+
+test "colors darken exactly around every rounding step, alone and side by side" {
+    var pixels: [23][4]u8 = undefined;
+    var factors: [23]f32 = undefined;
+    var expected: [23][4]u8 = undefined;
+    var count: usize = 0;
+    for (1..256) |value| for (0..value) |step| {
+        // The factor nearest to a product of step + 0.5, and those beside it.
+        const v: f32 = @floatFromInt(value);
+        const middle = (@as(f32, @floatFromInt(step)) + 0.5) / v;
+        for ([_]f32{ std.math.nextAfter(f32, middle, 0), middle, std.math.nextAfter(f32, middle, 1), @as(f32, @floatFromInt(step)) / v, 1 }) |f| {
+            const c: u8 = @intCast(value);
+            const alpha: u8 = switch (count % 5) {
+                0 => 0,
+                1 => 1,
+                else => 255,
+            };
+            pixels[count] = .{ c, 255 - c, c / 2, alpha };
+            factors[count] = f;
+            expected[count] = pixels[count];
+            if (alpha != 0) for (expected[count][0..3]) |*e| {
+                e.* = darkened(e.*, f);
+            };
+            count += 1;
+            if (count < pixels.len) continue;
+            count = 0;
+            darken(&pixels, &factors);
+            try std.testing.expectEqualSlices([4]u8, &expected, &pixels);
+        }
+    };
 }
 
 fn finiteOr(v: f32, fallback: f32) f32 {
