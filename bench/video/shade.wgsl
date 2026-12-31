@@ -50,6 +50,9 @@ fn find_ceilings(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocat
     let y0 = select(by, by - min(by, ry), y_negative);
     let x1 = min(ceiling_params.width, bx1 + select(0u, rx, x_positive));
     let y1 = min(ceiling_params.height, by1 + select(0u, ry, y_positive));
+    // The highest surface has the least depth, or the greatest if scale is
+    // negative, so then look for the least negated depth.
+    let sign = select(1.0, -1.0, ceiling_params.scale < 0.0);
     var least = 3.402823466e+38;
     var y = y0 + local.y;
     loop {
@@ -58,7 +61,7 @@ fn find_ceilings(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocat
         loop {
             if (x >= x1) { break; }
             let d = ceiling_depth[y * ceiling_params.width + x];
-            if (d == d && abs(d) < 3.402823466e+38) { least = min(least, d); }
+            if (d == d && abs(d) < 3.402823466e+38) { least = min(least, d * sign); }
             x += 8u;
         }
         y += 8u;
@@ -73,7 +76,7 @@ fn find_ceilings(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocat
         stride = stride / 2u;
     }
     if (lane == 0u) {
-        ceiling_out[group.y * tiles_x + group.x] = -min_lanes[0] * ceiling_params.scale;
+        ceiling_out[group.y * tiles_x + group.x] = -min_lanes[0] * abs(ceiling_params.scale);
     }
 }
 
