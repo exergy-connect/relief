@@ -44,7 +44,8 @@ general exponent nor an arbitrary curve is silently approximated.
 [Benchmark source](../bench/color.zig)
 
 For the local Quadro T1000 CUDA-driver result, see the
-[T1000 color lookup benchmark](t1000-color-benchmark.md).
+[T1000 color lookup benchmark](t1000-color-benchmark.md). For WebAssembly, see the
+[browser and Node benchmark](../bench/wasm/README.md).
 
 ## Reproduce
 
