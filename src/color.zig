@@ -1,5 +1,6 @@
 //! Borrowed, row-major planes. Strides count elements, not bytes.
 const std = @import("std");
+const builtin = @import("builtin");
 
 /// Straight-alpha sRGB in memory order R, G, B, A.
 pub const Pixel = [4]u8;
@@ -197,6 +198,10 @@ const Render = struct {
                 const mask = if (self.mask) |flags| flags.row(y) else null;
                 const start = switch (kind) {
                     .scalar => 0,
+                    .linear => if (builtin.cpu.arch == .wasm32)
+                        self.linearWasmRow(src, dst, mask) orelse self.vectorRow(kind, src, dst, mask, log_span)
+                    else
+                        self.vectorRow(kind, src, dst, mask, log_span),
                     // Out of line: inlined, these larger kernels slow the square loop on x86-64.
                     .gamma, .log, .curve => @call(.never_inline, vectorRow, .{ self, kind, src, dst, mask, log_span }),
                     else => self.vectorRow(kind, src, dst, mask, log_span),
@@ -217,6 +222,63 @@ const Render = struct {
     }
 
     const Mode = enum { scalar, linear, square, gamma, inverse, log, curve, cdf };
+
+    // WebAssembly SIMD has four f32 lanes but only two f64 lanes. Estimate
+    // linear palette indices in f32, and send values near a half-integer
+    // rounding boundary through the exact f64 sampler.
+    //
+    // With e = 2^-24, rounding `near` moves an index by at most
+    // 4095 e |near| / span, and rounding the span, the subtraction, the
+    // division, the reversal and the product by about 4095 e each. With |near|
+    // at most 8 spans that is 13 * 4095 e = 0.0032, less than half the margin.
+    // Bounds that are exact in f32 may be anywhere. Null for other mappings:
+    // they keep the general path.
+    fn linearWasmRow(self: *const Render, src: []const f32, dst: []Pixel, mask: ?[]const u8) ?usize {
+        const n = std.simd.suggestVectorLength(f32) orelse return null;
+        const m = self.mapping;
+        const near: f32 = @floatCast(m.near);
+        const far: f32 = @floatCast(m.far);
+        const span: f32 = @floatCast(m.far - m.near);
+        if (!std.math.isFinite(span) or span < std.math.floatMin(f32) or !((near == m.near and far == m.far) or @abs(near) <= 8 * span)) return null;
+
+        const F = @Vector(n, f32);
+        const I = @Vector(n, i32);
+        const near_v: F = @splat(near);
+        const span_v: F = @splat(span);
+        const one: F = @splat(1);
+        const scale: F = @splat(4095);
+        const half: F = @splat(0.5);
+        const safe_margin: f32 = 0.0078125; // 16 * f32 epsilon * 4095
+        const end = src.len - src.len % n;
+        var i: usize = 0;
+        while (i < end) : (i += n) {
+            const z: F = src[i..][0..n].*;
+            var valid = @abs(z) < @as(F, @splat(std.math.inf(f32)));
+            if (mask) |flags| {
+                const bytes: @Vector(n, u8) = flags[i..][0..n].*;
+                valid = valid & (bytes != @as(@Vector(n, u8), @splat(0)));
+            }
+            const far_v: F = @splat(far);
+            const above = @select(f32, z > near_v, z, near_v);
+            const d = @select(f32, above < far_v, above, far_v);
+            const u = (d - near_v) / span_v;
+            const v = (if (m.reverse) one - u else u) * scale;
+            const indices: I = @intFromFloat(v + half);
+            const sure = valid & (@abs(v - @floor(v) - half) > @as(F, @splat(safe_margin)));
+            if (@reduce(.And, sure)) {
+                inline for (0..n) |lane| {
+                    const rgb = self.palette.table[@intCast(indices[lane])];
+                    dst[i + lane] = .{ rgb[0], rgb[1], rgb[2], 255 };
+                }
+            } else inline for (0..n) |lane| {
+                dst[i + lane] = if (sure[lane]) blk: {
+                    const rgb = self.palette.table[@intCast(indices[lane])];
+                    break :blk .{ rgb[0], rgb[1], rgb[2], 255 };
+                } else if (valid[lane]) self.palette.sample(m, @floatCast(z[lane])) else m.invalid;
+            }
+        }
+        return end;
+    }
 
     // Preserve the reference f64 division and rounding at lookup boundaries.
     // Replace invalid lanes before conversion to integer, then restore their RGBA.
@@ -239,7 +301,10 @@ const Render = struct {
                 const bytes: @Vector(n, u8) = flags[i..][0..n].*;
                 valid = valid & (bytes != @as(@Vector(n, u8), @splat(0)));
             }
-            const d = @min(b, @max(a, @as(V, @floatCast(@select(f32, valid, z, @as(F, @splat(0)))))));
+            const wide: V = @floatCast(@select(f32, valid, z, @as(F, @splat(0))));
+            // Not @min and @max, which are slow on WebAssembly (see range.zig).
+            const above = @select(f64, wide > a, wide, a);
+            const d = @select(f64, above < b, above, b);
             const u = (d - a) / (b - a);
             const t = switch (mode) {
                 .linear => u,
@@ -254,7 +319,10 @@ const Render = struct {
                         @log(d) - @log(a);
                     break :blk numerator / @as(V, @splat(log_span));
                 },
-                .inverse => @min(one, ((d - a) / d) / ((b - a) / b)),
+                .inverse => blk: {
+                    const q = ((d - a) / d) / ((b - a) / b);
+                    break :blk @select(f64, q < one, q, one);
+                },
                 .curve => blk: {
                     // Every lane halves the same number of segments, so the search needs no branches.
                     const points = m.transfer.custom;
@@ -283,7 +351,9 @@ const Render = struct {
                 },
                 .cdf => blk: {
                     const histogram = m.transfer.equalized;
-                    const bins: @Vector(n, i32) = @intFromFloat(@min(u * @as(V, @splat(Cdf.size)), @as(V, @splat(Cdf.size - 1))));
+                    const top: V = @splat(Cdf.size - 1);
+                    const place = u * @as(V, @splat(Cdf.size));
+                    const bins: @Vector(n, i32) = @intFromFloat(@select(f64, place < top, place, top));
                     var ranks: V = undefined;
                     inline for (0..n) |lane| {
                         ranks[lane] = @floatFromInt(histogram.counts[@intCast(bins[lane])] -| histogram.first);
@@ -440,6 +510,48 @@ test "optimized rows match independent scalar sampling across masks, padding and
             }
         }
     }
+}
+
+// Only WebAssembly renders with this path, but it works on every target.
+test "f32 linear rows match scalar sampling around every palette step" {
+    const t = std.testing;
+    if (std.simd.suggestVectorLength(f32) == null) return error.SkipZigTest;
+    var palette: Palette = undefined;
+    for (&palette.table, 0..) |*rgb, i| rgb.* = .{ @truncate(i), @truncate(i >> 8), 42 };
+    const offsets = 5;
+    const special = [_]f32{ 0, -0.0, 1e-40, -1e30, 1e30, std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32) };
+    var input: [4095 * offsets + special.len]f32 = undefined;
+    var flags: [input.len]u8 = undefined;
+    var pixels: [input.len]Pixel = undefined;
+    for (&flags, 0..) |*flag, i| flag.* = @intFromBool(i % 7 != 0);
+    const depth = Depth{ .data = &input, .width = input.len, .height = 1, .stride = input.len };
+    const target = Target{ .data = &pixels, .width = input.len, .height = 1, .stride = input.len };
+    // Inexact bounds up to 8 spans from zero, then exact ones far from it.
+    for ([_][2]f64{ .{ 1, 9 }, .{ 0.3, 7.1 }, .{ -7.1, 0.3 }, .{ 7.9, 8.9 }, .{ 1e-30, 3e-30 }, .{ 1000, 1004.5 }, .{ -4096, -4095 } }) |range| {
+        for (0..4095) |i| {
+            const u = (@as(f64, @floatFromInt(i)) + 0.5) / 4095;
+            var z: f32 = @floatCast(range[0] + (range[1] - range[0]) * u);
+            for (0..offsets / 2) |_| z = std.math.nextAfter(f32, z, -std.math.inf(f32));
+            for (input[i * offsets ..][0..offsets]) |*v| {
+                v.* = z;
+                z = std.math.nextAfter(f32, z, std.math.inf(f32));
+            }
+        }
+        input[4095 * offsets ..].* = special;
+        for ([_]bool{ false, true }) |reverse| for ([_]?[]const u8{ null, &flags }) |mask| {
+            const m = Mapping{ .near = range[0], .far = range[1], .reverse = reverse };
+            const job = Render{ .depth = depth, .mask = null, .target = target, .mapping = m, .palette = &palette };
+            const end = job.linearWasmRow(&input, &pixels, mask).?;
+            try t.expect(input.len - end < std.simd.suggestVectorLength(f32).?);
+            for (pixels[0..end], input[0..end], flags[0..end]) |actual, z, flag| {
+                try t.expectEqual(if (mask != null and flag == 0) m.invalid else palette.sample(m, z), actual);
+            }
+        };
+    }
+    // Rounding these bounds could use up the margin.
+    const m = Mapping{ .near = 100.1, .far = 103.7 };
+    const job = Render{ .depth = depth, .mask = null, .target = target, .mapping = m, .palette = &palette };
+    try t.expectEqual(null, job.linearWasmRow(&input, &pixels, null));
 }
 
 test "curve search matches scalar sampling at every length and control point" {
