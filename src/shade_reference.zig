@@ -2,8 +2,8 @@
 //! `reach`, without the ceilings and vectors of `shade`. For tests and
 //! benchmarks, which compare bytes with it.
 const std = @import("std");
-const color = @import("color.zig");
-const shade = @import("shade.zig");
+pub const color = @import("color.zig");
+pub const shade = @import("shade.zig");
 
 /// Fill `out` (width * height, no padding) with the factors of the whole frame.
 pub fn factors(depth: color.Depth, light: shade.Light, out: []f32) !void {
