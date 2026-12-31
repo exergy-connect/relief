@@ -135,13 +135,16 @@ pub fn table(light: Light, steps: [][4]f32) ![3]f32 {
 }
 
 fn shadeBlock(depth: color.Depth, target: color.Target, light: Light, p: Prepared, steps: *const Steps, ceiling: f32, rect: color.Rect) void {
+    var buffer: [block]f32 = undefined;
+    const factors = buffer[0..rect.width];
     for (rect.y..rect.y + rect.height) |y| {
-        const out = target.row(y);
-        for (rect.x..rect.x + rect.width) |x| {
-            if (!std.math.isFinite(depth.row(y)[x]) or out[x][3] == 0) continue;
-            const f = factorAt(depth, light, p, steps, ceiling, x, y);
+        const out = target.row(y)[rect.x..][0..rect.width];
+        const depths = depth.row(y)[rect.x..][0..rect.width];
+        factorRow(depth, light, p, steps, ceiling, rect.x, y, factors);
+        for (out, depths, factors) |*px, d, f| {
+            if (!std.math.isFinite(d) or px[3] == 0) continue;
             inline for (0..3) |c| {
-                out[x][c] = @intFromFloat(@round(@as(f32, @floatFromInt(out[x][c])) * f));
+                px[c] = @intFromFloat(@round(@as(f32, @floatFromInt(px[c])) * f));
             }
         }
     }
@@ -149,11 +152,58 @@ fn shadeBlock(depth: color.Depth, target: color.Target, light: Light, p: Prepare
 
 fn factorBlock(depth: color.Depth, factors: Factors, light: Light, p: Prepared, steps: *const Steps, ceiling: f32, rect: color.Rect) void {
     for (rect.y..rect.y + rect.height) |y| {
-        const out = factors.row(y);
-        for (rect.x..rect.x + rect.width) |x| {
-            out[x] = if (std.math.isFinite(depth.row(y)[x])) factorAt(depth, light, p, steps, ceiling, x, y) else 1;
+        factorRow(depth, light, p, steps, ceiling, rect.x, y, factors.row(y)[rect.x..][0..rect.width]);
+    }
+}
+
+/// Brightness of the pixels from (x0, y) on, and 1 where the depth is nonfinite.
+fn factorRow(depth: color.Depth, light: Light, p: Prepared, steps: *const Steps, ceiling: f32, x0: usize, y: usize, out: []f32) void {
+    const row = depth.row(y);
+    var i: usize = 0;
+    if (std.simd.suggestVectorLength(f32)) |n| {
+        // Packets need both neighbors of each pixel, so the first and last
+        // columns of the picture are left to the scalar code.
+        if (x0 == 0 and out.len > 0) {
+            out[0] = if (std.math.isFinite(row[0])) factorAt(depth, light, p, steps, ceiling, 0, y) else 1;
+            i = 1;
+        }
+        while (i + n <= out.len and x0 + i + n < depth.width) : (i += n) {
+            out[i..][0..n].* = factorPacket(n, depth, light, p, steps, ceiling, x0 + i, y);
         }
     }
+    for (out[i..], x0 + i..) |*f, x| {
+        f.* = if (std.math.isFinite(row[x])) factorAt(depth, light, p, steps, ceiling, x, y) else 1;
+    }
+}
+
+/// `factorAt` for n pixels side by side, with the same operations in the same
+/// order, and 1 where the depth is nonfinite.
+inline fn factorPacket(comptime n: usize, depth: color.Depth, light: Light, p: Prepared, steps: *const Steps, ceiling: f32, x: usize, y: usize) @Vector(n, f32) {
+    const V = @Vector(n, f32);
+    const zero: V = @splat(0);
+    const one: V = @splat(1);
+    const row = depth.row(y);
+    const d: V = row[x..][0..n].*;
+    const finite = d - d == zero;
+    const left = finiteOrPacket(n, row[x - 1 ..][0..n].*, d);
+    const right = finiteOrPacket(n, row[x + 1 ..][0..n].*, d);
+    const above = finiteOrPacket(n, depth.row(y -| 1)[x..][0..n].*, d);
+    const below = finiteOrPacket(n, depth.row(@min(y + 1, depth.height - 1))[x..][0..n].*, d);
+    const half: V = @splat(0.5 * light.scale);
+    const nx = (right - left) * half;
+    const ny = (below - above) * half;
+    const dot = nx * @as(V, @splat(p.light[0])) + ny * @as(V, @splat(p.light[1])) + @as(V, @splat(p.light[2]));
+    var lit = @select(f32, dot > zero, dot / @sqrt(nx * nx + ny * ny + one), zero);
+    if (p.casts) {
+        const cast = finite & (lit > zero);
+        if (@reduce(.Or, cast)) lit = @select(f32, shadowedPacket(n, depth, light, steps, ceiling, x, y, -d * @as(V, @splat(light.scale)), cast), zero, lit);
+    }
+    const ambient: V = @splat(light.ambient);
+    return @select(f32, finite, ambient + @as(V, @splat(1 - light.ambient)) * lit, one);
+}
+
+inline fn finiteOrPacket(comptime n: usize, v: @Vector(n, f32), fallback: @Vector(n, f32)) @Vector(n, f32) {
+    return @select(f32, v - v == @as(@Vector(n, f32), @splat(0)), v, fallback);
 }
 
 /// Brightness of the pixel at (x, y), whose depth is finite.
@@ -181,7 +231,7 @@ inline fn factorAt(depth: color.Depth, light: Light, p: Prepared, steps: *const 
         const len = @sqrt(nx * nx + ny * ny + 1);
         lit = @max(0, dot / len);
     }
-    if (lit > 0 and p.casts and shadowed(depth, light.reach, light.scale, steps, ceiling, x, y, -d * light.scale)) lit = 0;
+    if (lit > 0 and p.casts and shadowed(depth, light.reach, light.scale, steps, ceiling, x, y, -d * light.scale, 1)) lit = 0;
     return light.ambient + (1 - light.ambient) * lit;
 }
 
@@ -252,13 +302,49 @@ fn finiteOr(v: f32, fallback: f32) f32 {
     return if (std.math.isFinite(v)) v else fallback;
 }
 
-fn shadowed(depth: color.Depth, reach: usize, scale: f32, steps: *const Steps, ceiling: f32, x: usize, y: usize, h0: f32) bool {
+/// Follow the rays of n pixels side by side. Every ray takes the same steps, so
+/// step s of all of them reads n adjacent depths. Pixels without `cast` give false.
+inline fn shadowedPacket(comptime n: usize, depth: color.Depth, light: Light, steps: *const Steps, ceiling: f32, x: usize, y: usize, h0: @Vector(n, f32), cast: @Vector(n, bool)) @Vector(n, bool) {
+    const V = @Vector(n, f32);
     const w: i64 = @intCast(depth.width);
     const h: i64 = @intCast(depth.height);
     const stride: i64 = @intCast(depth.stride);
     const ix: i64 = @intCast(x);
     const iy: i64 = @intCast(y);
-    var s: usize = 1;
+    const top: V = @splat(ceiling);
+    const scale: V = @splat(light.scale);
+    var active = cast;
+    var hits: @Vector(n, bool) = @splat(false);
+    for (1..@as(usize, light.reach) + 1) |s| {
+        const ray = h0 + @as(V, @splat(steps.rise[s]));
+        active = active & (ray < top);
+        if (!@reduce(.Or, active)) break;
+        const sx = ix + steps.dx[s];
+        const sy = iy + steps.dy[s];
+        if (sy < 0 or sy >= h) break;
+        if (sx < 0 or sx + n > w) {
+            // Some rays leave the picture before others: finish them one by one.
+            inline for (0..n) |lane| {
+                if (active[lane]) hits[lane] = shadowed(depth, light.reach, light.scale, steps, ceiling, x + lane, y, h0[lane], s);
+            }
+            break;
+        }
+        const v: V = depth.data[@intCast(sy * stride + sx)..][0..n].*;
+        const hit = active & (v - v == @as(V, @splat(0))) & (-v * scale > ray);
+        hits = hits | hit;
+        active = active & !hit;
+    }
+    return hits;
+}
+
+/// Whether the ray from (x, y) at height h0 meets a surface from step `first` on.
+fn shadowed(depth: color.Depth, reach: usize, scale: f32, steps: *const Steps, ceiling: f32, x: usize, y: usize, h0: f32, first: usize) bool {
+    const w: i64 = @intCast(depth.width);
+    const h: i64 = @intCast(depth.height);
+    const stride: i64 = @intCast(depth.stride);
+    const ix: i64 = @intCast(x);
+    const iy: i64 = @intCast(y);
+    var s = first;
     while (s <= reach) : (s += 1) {
         const ray = h0 + steps.rise[s];
         // Nothing the ray can still meet is higher: the answer is already known.
