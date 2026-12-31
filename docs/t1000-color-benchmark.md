@@ -38,3 +38,24 @@ therefore does not show an end-to-end improvement for relief's renderer; it
 shows the kernel cost separately from the cost of moving a frame across PCIe.
 The reported PCIe link was Gen 1 ×16, and GPU clocks were not fixed, so these
 measurements describe this host and setup only.
+
+## Reciprocal normalization
+
+The script also times a second kernel that multiplies by the reciprocal of the
+span instead of dividing by it. The benchmark's span is 8, a power of two, so
+1/8 is exact and both kernels round to the same `f64`. This does not hold for
+arbitrary ranges, and relief's renderer keeps the division. Both kernels pass
+the check described above and give the same checksums.
+
+Measured on 2026-12-31 on the same host and driver, with a PCIe Gen 3 ×16 link.
+The two kernels take turns, with three warm-ups and 21 timed samples each. GPU
+clocks were not fixed. Values are for run 1 / run 2.
+
+| Workload | Divide, kernel median | Reciprocal, kernel median | Divide, upload + launch + readback | Reciprocal, upload + launch + readback |
+|---|---:|---:|---:|---:|
+| 1920 × 1080 | 1.099 / 1.102 ms | 0.595 / 0.597 ms | 3.428 / 3.488 ms | 2.994 / 2.843 ms |
+| 3840 × 2160 | 3.337 / 3.341 ms | 1.803 / 1.804 ms | 12.975 / 12.565 ms | 11.388 / 11.323 ms |
+
+The reciprocal cuts the kernel's median by 46% at both sizes. With the
+transfers, both kernels remain slower than the six-task CPU times above, so this
+helps only when the depth is already on the GPU.

@@ -1,0 +1,394 @@
+//! Directional shading and cast shadows over a colored depth plane.
+//!
+//! Each output pixel depends only on the depths around it: its four neighbors
+//! for the surface normal, and the samples along the ray toward the light for
+//! the cast shadow. Shading a rectangle therefore gives the same bytes as
+//! shading the whole frame, which is what lets `video` redraw only the tiles
+//! that changed.
+const std = @import("std");
+const color = @import("color.zig");
+
+pub const Light = struct {
+    /// Direction toward the light in the image plane, in degrees. 0 points
+    /// along +x and 90 along +y (down the image). 225 is a light at top left.
+    azimuth: f32 = 225,
+    /// Height of the light above the image plane, in degrees.
+    elevation: f32 = 35,
+    /// Pixels of height per depth unit. Increasing depth points away from the
+    /// camera, so height is `-depth * scale`.
+    scale: f32 = 1,
+    /// Brightness of surfaces that face away from the light or lie in shadow.
+    ambient: f32 = 0.25,
+    shadows: bool = true,
+    /// Longest cast shadow, in pixels along the light direction.
+    reach: u16 = 64,
+
+    pub fn validate(self: Light) !void {
+        if (!std.math.isFinite(self.azimuth) or !(self.elevation > 0 and self.elevation <= 90) or
+            !std.math.isFinite(self.scale) or !(self.ambient >= 0 and self.ambient <= 1))
+            return error.InvalidLight;
+    }
+
+    /// How far, in pixels, a depth change can move the output: one pixel for
+    /// the normals, plus the shadow reach on the side away from the light.
+    pub fn spread(self: Light) Spread {
+        const p = Prepared.init(self);
+        var s = Spread{};
+        if (p.casts) {
+            const rx: usize = @intFromFloat(@ceil(@as(f32, @floatFromInt(self.reach)) * @abs(p.dx)));
+            const ry: usize = @intFromFloat(@ceil(@as(f32, @floatFromInt(self.reach)) * @abs(p.dy)));
+            // A change at q shades the pixels whose rays pass q: q - s * direction.
+            if (p.dx > 0) s.left += rx else s.right += rx;
+            if (p.dy > 0) s.up += ry else s.down += ry;
+        }
+        return s;
+    }
+};
+
+/// Pixels of influence on each side of a change. Includes the normals' one pixel.
+pub const Spread = struct { left: usize = 1, right: usize = 1, up: usize = 1, down: usize = 1 };
+
+const Prepared = struct {
+    light: [3]f32,
+    dx: f32,
+    dy: f32,
+    rise: f32,
+    casts: bool,
+
+    fn init(l: Light) Prepared {
+        const az = l.azimuth * std.math.pi / 180;
+        const el = l.elevation * std.math.pi / 180;
+        const flat = @cos(el);
+        const casts = l.shadows and l.reach > 0 and l.elevation < 90;
+        return .{
+            .light = .{ flat * @cos(az), flat * @sin(az), @sin(el) },
+            .dx = @cos(az),
+            .dy = @sin(az),
+            .rise = if (casts) @tan(el) else 0,
+            .casts = casts,
+        };
+    }
+};
+
+/// Longest `reach` that `apply` accepts.
+pub const max_reach = 1024;
+
+/// Side of the blocks that share one early-exit ceiling.
+const block = 32;
+
+/// The ray's integer steps and its height above the start at each step.
+const Steps = struct {
+    dx: [max_reach + 1]i32 = undefined,
+    dy: [max_reach + 1]i32 = undefined,
+    rise: [max_reach + 1]f32 = undefined,
+};
+
+/// Shade `rect` of `target`, already colored from `depth`, in place. Reads
+/// depths outside the rectangle as needed. Leaves pixels with nonfinite depth
+/// or zero alpha as they are.
+pub fn apply(depth: color.Depth, target: color.Target, light: Light, rect: color.Rect) !void {
+    try light.validate();
+    if (light.reach > max_reach) return error.InvalidLight;
+    try depth.validate();
+    try target.validate();
+    if (target.width != depth.width or target.height != depth.height) return error.ShapeMismatch;
+    _ = try target.subview(rect);
+    if (rect.width == 0 or rect.height == 0) return;
+    const p = Prepared.init(light);
+    var steps: Steps = .{};
+    fillSteps(p, light.reach, &steps);
+    // Each block gets the lowest ceiling that still covers every ray from it.
+    var by = rect.y;
+    while (by < rect.y + rect.height) : (by += block) {
+        var bx = rect.x;
+        while (bx < rect.x + rect.width) : (bx += block) {
+            const b = color.Rect{ .x = bx, .y = by, .width = @min(block, rect.x + rect.width - bx), .height = @min(block, rect.y + rect.height - by) };
+            const ceiling = if (p.casts) highest(depth, light, p, b) else 0;
+            shadeBlock(depth, target, light, p, &steps, ceiling, b);
+        }
+    }
+}
+
+fn fillSteps(p: Prepared, reach: usize, steps: *Steps) void {
+    if (p.casts) for (1..reach + 1) |s| {
+        const t: f32 = @floatFromInt(s);
+        steps.dx[s] = @intFromFloat(@round(t * p.dx));
+        steps.dy[s] = @intFromFloat(@round(t * p.dy));
+        steps.rise[s] = t * p.rise;
+    };
+}
+
+/// What a GPU port needs to shade like `apply`. `steps[s]` for s in
+/// 1..reach holds the ray's x and y offsets and its rise at step s. Returns
+/// the unit vector toward the light, and zero steps when nothing casts.
+pub fn table(light: Light, steps: [][4]f32) ![3]f32 {
+    try light.validate();
+    if (light.reach > max_reach or steps.len < @as(usize, light.reach) + 1) return error.InvalidLight;
+    const p = Prepared.init(light);
+    var all: Steps = .{};
+    fillSteps(p, light.reach, &all);
+    @memset(steps, .{ 0, 0, 0, 0 });
+    if (p.casts) for (1..@as(usize, light.reach) + 1) |s| {
+        steps[s] = .{ @floatFromInt(all.dx[s]), @floatFromInt(all.dy[s]), all.rise[s], 0 };
+    };
+    return p.light;
+}
+
+fn shadeBlock(depth: color.Depth, target: color.Target, light: Light, p: Prepared, steps: *const Steps, ceiling: f32, rect: color.Rect) void {
+    for (rect.y..rect.y + rect.height) |y| {
+        const out = target.row(y);
+        for (rect.x..rect.x + rect.width) |x| {
+            if (!std.math.isFinite(depth.row(y)[x]) or out[x][3] == 0) continue;
+            const f = factorAt(depth, light, p, steps, ceiling, x, y);
+            inline for (0..3) |c| {
+                out[x][c] = @intFromFloat(@round(@as(f32, @floatFromInt(out[x][c])) * f));
+            }
+        }
+    }
+}
+
+fn factorBlock(depth: color.Depth, factors: Factors, light: Light, p: Prepared, steps: *const Steps, ceiling: f32, rect: color.Rect) void {
+    for (rect.y..rect.y + rect.height) |y| {
+        const out = factors.row(y);
+        for (rect.x..rect.x + rect.width) |x| {
+            out[x] = if (std.math.isFinite(depth.row(y)[x])) factorAt(depth, light, p, steps, ceiling, x, y) else 1;
+        }
+    }
+}
+
+/// Brightness of the pixel at (x, y), whose depth is finite.
+inline fn factorAt(depth: color.Depth, light: Light, p: Prepared, steps: *const Steps, ceiling: f32, x: usize, y: usize) f32 {
+    const w = depth.width;
+    const h = depth.height;
+    const half = 0.5 * light.scale;
+    const row = depth.row(y);
+    const d = row[x];
+    const left = finiteOr(row[if (x == 0) 0 else x - 1], d);
+    const right = finiteOr(row[@min(x + 1, w - 1)], d);
+    const above = finiteOr(depth.row(if (y == 0) 0 else y - 1)[x], d);
+    const below = finiteOr(depth.row(@min(y + 1, h - 1))[x], d);
+    // Height is -depth * scale; the normal is (-dh/dx, -dh/dy, 1).
+    const nx = (right - left) * half;
+    const ny = (below - above) * half;
+    const dot = nx * p.light[0] + ny * p.light[1] + p.light[2];
+    var lit: f32 = 0;
+    // A finite nonpositive dot is ambient-only, so skip sqrt and divide.
+    if (dot > 0) {
+        const len = @sqrt(nx * nx + ny * ny + 1);
+        lit = dot / len;
+    } else if (!std.math.isFinite(dot)) {
+        // Preserve the old NaN and infinity behavior for extreme inputs.
+        const len = @sqrt(nx * nx + ny * ny + 1);
+        lit = @max(0, dot / len);
+    }
+    if (lit > 0 and p.casts and shadowed(depth, light.reach, light.scale, steps, ceiling, x, y, -d * light.scale)) lit = 0;
+    return light.ambient + (1 - light.ambient) * lit;
+}
+
+/// Per-pixel brightness, the part of shading that depends only on depths.
+/// Row-major; the stride counts elements.
+pub const Factors = struct {
+    data: []f32,
+    width: usize,
+    height: usize,
+    stride: usize,
+
+    pub fn row(self: Factors, y: usize) []f32 {
+        return self.data[y * self.stride ..][0..self.width];
+    }
+
+    fn validate(self: Factors) !void {
+        if (self.width == 0 or self.height == 0) return;
+        if (self.stride < self.width) return error.InvalidStride;
+        const last = try std.math.mul(usize, self.height - 1, self.stride);
+        if (try std.math.add(usize, last, self.width) > self.data.len) return error.ShortBuffer;
+    }
+};
+
+/// Store the brightness `apply` would use for each pixel of `rect`, and 1
+/// where the depth is nonfinite. `applyFactors` then shades a picture colored
+/// with any mapping to the same bytes as `apply`.
+pub fn factorsInto(depth: color.Depth, factors: Factors, light: Light, rect: color.Rect) !void {
+    try light.validate();
+    if (light.reach > max_reach) return error.InvalidLight;
+    try depth.validate();
+    try factors.validate();
+    if (factors.width != depth.width or factors.height != depth.height) return error.ShapeMismatch;
+    _ = try depth.subview(rect);
+    if (rect.width == 0 or rect.height == 0) return;
+    const p = Prepared.init(light);
+    var steps: Steps = .{};
+    fillSteps(p, light.reach, &steps);
+    var by = rect.y;
+    while (by < rect.y + rect.height) : (by += block) {
+        var bx = rect.x;
+        while (bx < rect.x + rect.width) : (bx += block) {
+            const b = color.Rect{ .x = bx, .y = by, .width = @min(block, rect.x + rect.width - bx), .height = @min(block, rect.y + rect.height - by) };
+            const ceiling = if (p.casts) highest(depth, light, p, b) else 0;
+            factorBlock(depth, factors, light, p, &steps, ceiling, b);
+        }
+    }
+}
+
+/// Shade `rect` of `target` with stored factors. Leaves zero-alpha pixels.
+pub fn applyFactors(target: color.Target, factors: Factors, rect: color.Rect) !void {
+    try target.validate();
+    try factors.validate();
+    if (factors.width != target.width or factors.height != target.height) return error.ShapeMismatch;
+    _ = try target.subview(rect);
+    for (rect.y..rect.y + rect.height) |y| {
+        const out = target.row(y)[rect.x..][0..rect.width];
+        const fs = factors.row(y)[rect.x..][0..rect.width];
+        for (out, fs) |*px, f| {
+            if (px[3] == 0) continue;
+            inline for (0..3) |c| {
+                px[c] = @intFromFloat(@round(@as(f32, @floatFromInt(px[c])) * f));
+            }
+        }
+    }
+}
+
+fn finiteOr(v: f32, fallback: f32) f32 {
+    return if (std.math.isFinite(v)) v else fallback;
+}
+
+fn shadowed(depth: color.Depth, reach: usize, scale: f32, steps: *const Steps, ceiling: f32, x: usize, y: usize, h0: f32) bool {
+    const w: i64 = @intCast(depth.width);
+    const h: i64 = @intCast(depth.height);
+    const stride: i64 = @intCast(depth.stride);
+    const ix: i64 = @intCast(x);
+    const iy: i64 = @intCast(y);
+    var s: usize = 1;
+    while (s <= reach) : (s += 1) {
+        const ray = h0 + steps.rise[s];
+        // Nothing the ray can still meet is higher: the answer is already known.
+        if (ray >= ceiling) return false;
+        const sx = ix + steps.dx[s];
+        const sy = iy + steps.dy[s];
+        if (sx < 0 or sy < 0 or sx >= w or sy >= h) return false;
+        const d = depth.data[@intCast(sy * stride + sx)];
+        if (std.math.isFinite(d) and -d * scale > ray) return true;
+    }
+    return false;
+}
+
+/// The highest surface any ray from `rect` can reach. Only used to stop rays
+/// early, so the result does not depend on the rectangle.
+fn highest(depth: color.Depth, light: Light, p: Prepared, rect: color.Rect) f32 {
+    const reach: f32 = @floatFromInt(light.reach);
+    const rx: usize = @intFromFloat(@ceil(reach * @abs(p.dx)) + 1);
+    const ry: usize = @intFromFloat(@ceil(reach * @abs(p.dy)) + 1);
+    const x0 = if (p.dx < 0) rect.x -| rx else rect.x;
+    const x1 = @min(depth.width, rect.x + rect.width + if (p.dx > 0) rx else 0);
+    const y0 = if (p.dy < 0) rect.y -| ry else rect.y;
+    const y1 = @min(depth.height, rect.y + rect.height + if (p.dy > 0) ry else 0);
+    const V = @Vector(8, f32);
+    const inf: V = @splat(std.math.inf(f32));
+    var lanes = inf;
+    var least = std.math.inf(f32);
+    for (y0..y1) |y| {
+        const r = depth.row(y)[x0..x1];
+        var i: usize = 0;
+        while (i + 8 <= r.len) : (i += 8) {
+            const v: V = r[i..][0..8].*;
+            // Nonfinite depths are skipped: NaN fails the test, and an
+            // infinity minus itself is NaN.
+            lanes = @min(lanes, @select(f32, v - v == @as(V, @splat(0)), v, inf));
+        }
+        for (r[i..]) |d| {
+            if (std.math.isFinite(d)) least = @min(least, d);
+        }
+    }
+    least = @min(least, @reduce(.Min, lanes));
+    return if (std.math.isFinite(least)) -least * light.scale else -std.math.inf(f32);
+}
+
+test "a flat plane facing the camera takes the light's elevation" {
+    const t = std.testing;
+    var depths: [16]f32 = @splat(2);
+    var pixels: [16]color.Pixel = @splat(.{ 200, 100, 50, 255 });
+    const depth = color.Depth{ .data = &depths, .width = 4, .height = 4, .stride = 4 };
+    const light = Light{ .elevation = 30, .ambient = 0 };
+    try apply(depth, .{ .data = &pixels, .width = 4, .height = 4, .stride = 4 }, light, .{ .x = 0, .y = 0, .width = 4, .height = 4 });
+    try t.expectEqual(color.Pixel{ 100, 50, 25, 255 }, pixels[5]);
+}
+
+test "a tall block casts a shadow away from the light" {
+    const t = std.testing;
+    const w = 16;
+    var depths: [w * w]f32 = @splat(10);
+    depths[8 * w + 4] = 0;
+    var pixels: [w * w]color.Pixel = @splat(.{ 255, 255, 255, 255 });
+    const depth = color.Depth{ .data = &depths, .width = w, .height = w, .stride = w };
+    // Light along -x: the shadow falls to +x of the block.
+    const light = Light{ .azimuth = 180, .elevation = 45, .scale = 1, .ambient = 0.2, .reach = 16 };
+    try apply(depth, .{ .data = &pixels, .width = w, .height = w, .stride = w }, light, .{ .x = 0, .y = 0, .width = w, .height = w });
+    try t.expectEqual(@as(u8, 51), pixels[8 * w + 9][0]);
+    try t.expect(pixels[8 * w + 2][0] > 51);
+    try t.expect(pixels[2 * w + 9][0] > 51);
+}
+
+test "shading any rectangle matches shading the whole frame" {
+    const t = std.testing;
+    const w = 40;
+    const h = 30;
+    var depths: [w * h]f32 = undefined;
+    for (&depths, 0..) |*d, i| {
+        const x: f32 = @floatFromInt(i % w);
+        const y: f32 = @floatFromInt(i / w);
+        d.* = 5 + 2 * @sin(x / 3) * @cos(y / 4);
+    }
+    depths[7] = std.math.nan(f32);
+    const depth = color.Depth{ .data = &depths, .width = w, .height = h, .stride = w };
+    const palette = color.Palette.init(.inlet);
+    const mapping = color.Mapping{ .near = 3, .far = 7 };
+    var whole: [w * h]color.Pixel = undefined;
+    var parts: [w * h]color.Pixel = undefined;
+    const light = Light{ .scale = 4, .reach = 12 };
+    const all = color.Rect{ .x = 0, .y = 0, .width = w, .height = h };
+    const target = color.Target{ .data = &whole, .width = w, .height = h, .stride = w };
+    try color.renderInto(depth, null, target, mapping, &palette);
+    try apply(depth, target, light, all);
+    const pieces = color.Target{ .data = &parts, .width = w, .height = h, .stride = w };
+    var y: usize = 0;
+    while (y < h) : (y += 7) {
+        var x: usize = 0;
+        while (x < w) : (x += 9) {
+            const r = color.Rect{ .x = x, .y = y, .width = @min(9, w - x), .height = @min(7, h - y) };
+            try color.renderInto(try depth.subview(r), null, try pieces.subview(r), mapping, &palette);
+            try apply(depth, pieces, light, r);
+        }
+    }
+    try t.expectEqualSlices(u8, std.mem.sliceAsBytes(&whole), std.mem.sliceAsBytes(&parts));
+}
+
+test "stored factors shade like apply under any mapping" {
+    const t = std.testing;
+    const w = 40;
+    const h = 24;
+    var depths: [w * h]f32 = undefined;
+    for (&depths, 0..) |*d, i| {
+        const x: f32 = @floatFromInt(i % w);
+        const y: f32 = @floatFromInt(i / w);
+        d.* = 5 + 2 * @sin(x / 3) * @cos(y / 4);
+    }
+    depths[9] = std.math.inf(f32);
+    const depth = color.Depth{ .data = &depths, .width = w, .height = h, .stride = w };
+    const palette = color.Palette.init(.turbo);
+    const light = Light{ .scale = 4, .reach = 12 };
+    const all = color.Rect{ .x = 0, .y = 0, .width = w, .height = h };
+    var store: [w * h]f32 = undefined;
+    const factors = Factors{ .data = &store, .width = w, .height = h, .stride = w };
+    try factorsInto(depth, factors, light, all);
+    for ([_]color.Mapping{ .{ .near = 3, .far = 7 }, .{ .near = 4, .far = 6, .reverse = true } }) |mapping| {
+        var want: [w * h]color.Pixel = undefined;
+        var got: [w * h]color.Pixel = undefined;
+        const a = color.Target{ .data = &want, .width = w, .height = h, .stride = w };
+        const b = color.Target{ .data = &got, .width = w, .height = h, .stride = w };
+        try color.renderInto(depth, null, a, mapping, &palette);
+        try apply(depth, a, light, all);
+        try color.renderInto(depth, null, b, mapping, &palette);
+        try applyFactors(b, factors, all);
+        try t.expectEqualSlices(u8, std.mem.sliceAsBytes(&want), std.mem.sliceAsBytes(&got));
+    }
+}

@@ -457,6 +457,22 @@ pass, four radix passes select both ranks with two 256-entry counters
 (4 KiB total on 64-bit targets). The input stays in place. Reuse the mapping
 for dirty regions and fitting comparisons. Request clipping counts separately.
 
+`color.fitParallel(io, max_tasks, depth, mask, range)` gives the same result
+with parallel scans. A host with its own scheduler can use `color.Fitting`:
+
+```zig
+var fitting = try color.Fitting.init(depth, mask, range, .linear);
+while (fitting.result == null) {
+    // Scan every row once, on as many threads as there are parts.
+    fitting.scan(&parts[0], 0, middle);
+    fitting.scan(&parts[1], middle, depth.height);
+    try fitting.advance(&parts);
+}
+```
+
+With a single part, set `fitting.wide` to a `color.Fitting.Wide` before the
+first scan: percentiles then need one scan less.
+
 ## Depth transfers
 
 ![Sailboat with six different transfers and the Inlet palette](docs/transfers.png)
@@ -512,6 +528,20 @@ always uses the midpoint. Empty valid input cannot produce a CDF.
 Reversal follows the transfer. Call `mapping.validate()` before standalone
 legend sampling through `palette.sample(mapping, depthValue)`.
 The shared [preview](examples/preview.zig) writes `transfer-*.ppm` files.
+
+## Shaded video
+
+`relief.shade.apply` shades a colored picture in place from its depths:
+directional light, and shadows cast along the light up to `reach` pixels. Any
+rectangle shades to the same bytes as the whole frame. `shade.factorsInto` stores each
+pixel's brightness instead, and `shade.applyFactors` shades a picture colored
+with any mapping to the same bytes.
+
+`relief.video.Video` processes depth video with key frames. A key frame fits
+the range, colors and shades everything. Frames in between keep that range and
+redraw only the tiles whose output can change, so each frame matches a full
+render with the same mapping. Keep the target between frames. See
+[the relief-video benchmark](bench/video/README.md).
 
 ## Reconstruction research
 

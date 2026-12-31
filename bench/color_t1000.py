@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Benchmark relief's linear palette index on a CUDA device via its driver."""
+"""Benchmark relief's linear palette index on a CUDA device via its driver.
+
+Compares the general f64 division with multiplication by the reciprocal span.
+The span here is 8, so 1/8 is exact and both must select the same index.
+"""
 import ctypes as C
 import hashlib
 import statistics
@@ -63,6 +67,26 @@ PTX = r'''
  st.global.u32 [%rd5], %r7;
 DONE: ret;
 }
+.visible .entry color_linear_reciprocal(
+ .param .u64 p_depth, .param .u64 p_palette, .param .u64 p_out,
+ .param .u32 p_count, .param .f64 p_near, .param .f64 p_inv_span)
+{
+ .reg .pred %p<2>; .reg .b32 %r<8>; .reg .b64 %rd<6>; .reg .f32 %f<2>; .reg .f64 %fd<4>;
+ ld.param.u64 %rd1, [p_depth]; ld.param.u64 %rd2, [p_palette];
+ ld.param.u64 %rd3, [p_out]; ld.param.u32 %r1, [p_count];
+ ld.param.f64 %fd1, [p_near]; ld.param.f64 %fd2, [p_inv_span];
+ mov.u32 %r2, %ctaid.x; mov.u32 %r3, %ntid.x; mov.u32 %r4, %tid.x;
+ mad.lo.u32 %r5, %r2, %r3, %r4; setp.ge.u32 %p1, %r5, %r1; @%p1 bra DONE;
+ mul.wide.u32 %rd4, %r5, 4; add.u64 %rd5, %rd1, %rd4;
+ ld.global.f32 %f1, [%rd5]; cvt.f64.f32 %fd3, %f1; sub.rn.f64 %fd3, %fd3, %fd1; mul.rn.f64 %fd3, %fd3, %fd2;
+ max.f64 %fd3, %fd3, 0d0000000000000000; min.f64 %fd3, %fd3, 0d3ff0000000000000;
+ mul.rn.f64 %fd3, %fd3, 0d40affe0000000000; add.rn.f64 %fd3, %fd3, 0d3fe0000000000000;
+ cvt.rzi.u32.f64 %r6, %fd3; min.u32 %r6, %r6, 4095;
+ mul.wide.u32 %rd5, %r6, 4; add.u64 %rd5, %rd2, %rd5;
+ ld.global.u32 %r7, [%rd5]; mul.wide.u32 %rd5, %r5, 4; add.u64 %rd5, %rd3, %rd5;
+ st.global.u32 [%rd5], %r7;
+DONE: ret;
+}
 '''
 
 def alloc(size):
@@ -84,9 +108,12 @@ def main():
     ctx = PTR(); check(ctx_create(C.byref(ctx), 0, dev), "cuCtxCreate")
     image = C.create_string_buffer(PTX.encode() + b"\0")
     mod = PTR(); check(module_load(C.byref(mod), image), "cuModuleLoadData")
-    kernel = PTR(); check(module_function(C.byref(kernel), mod, b"color_linear"), "cuModuleGetFunction")
+    kernels = {}
+    for variant, entry in (("divide", b"color_linear"), ("reciprocal", b"color_linear_reciprocal")):
+        kernels[variant] = PTR()
+        check(module_function(C.byref(kernels[variant]), mod, entry), "cuModuleGetFunction")
     print(f"GPU,{name.value.decode()}")
-    print("job,width,height,validation,kernel_median_ms,kernel_p95_ms,upload_launch_readback_ms,pixels,checksum")
+    print("job,width,height,variant,validation,kernel_median_ms,kernel_p95_ms,upload_launch_readback_ms,pixels,checksum")
     palette = (C.c_uint32 * 4096)(*(0xff000000 | (i << 8) | (4095 - i) for i in range(4096)))
     for width, height in ((1920, 1080), (3840, 2160)):
         count = width * height
@@ -101,36 +128,45 @@ def main():
         d_in, d_pal, d_out = alloc(count * 4), alloc(4096 * 4), alloc(count * 4)
         check(copy_htod(d_in, host_in, count * 4), "upload depth")
         check(copy_htod(d_pal, palette, 4096 * 4), "upload palette")
-        params = [C.c_uint64(d_in), C.c_uint64(d_pal), C.c_uint64(d_out), C.c_uint32(count), C.c_double(1), C.c_double(8)]
-        args = (C.c_void_p * 6)(*(C.cast(C.byref(v), C.c_void_p) for v in params))
+        params, args = {}, {}
+        for variant, scale in (("divide", 8.0), ("reciprocal", 0.125)):
+            params[variant] = [C.c_uint64(d_in), C.c_uint64(d_pal), C.c_uint64(d_out), C.c_uint32(count), C.c_double(1), C.c_double(scale)]
+            args[variant] = (C.c_void_p * 6)(*(C.cast(C.byref(v), C.c_void_p) for v in params[variant]))
         grid = (count + 255) // 256
-        check(launch(kernel, grid, 1, 1, 256, 1, 1, 0, PTR(0), args, None), "validation launch")
-        check(sync(), "validation sync")
-        got = (C.c_uint32 * count)(); check(copy_dtoh(got, d_out, count * 4), "readback")
-        for i in range(count):
-            t = (float(host_in[i]) - 1.0) / 8.0
-            index = min(4095, int(max(0.0, min(1.0, t)) * 4095 + 0.5))
-            expected = 0xff000000 | (index << 8) | (4095 - index)
-            if got[i] != expected:
-                raise AssertionError(f"mismatch at {i}: {got[i]:08x} != {expected:08x}")
+        got = (C.c_uint32 * count)()
+        checksums = {}
+        for variant, kernel in kernels.items():
+            check(launch(kernel, grid, 1, 1, 256, 1, 1, 0, PTR(0), args[variant], None), "validation launch")
+            check(sync(), "validation sync")
+            check(copy_dtoh(got, d_out, count * 4), "readback")
+            for i in range(count):
+                t = (float(host_in[i]) - 1.0) / 8.0
+                index = min(4095, int(max(0.0, min(1.0, t)) * 4095 + 0.5))
+                expected = 0xff000000 | (index << 8) | (4095 - index)
+                if got[i] != expected:
+                    raise AssertionError(f"{variant} mismatch at {i}: {got[i]:08x} != {expected:08x}")
+            checksums[variant] = hashlib.sha256(memoryview(got).cast("B")).hexdigest()[:16]
         start, stop = PTR(), PTR(); check(event_create(C.byref(start), 0), "event create")
         check(event_create(C.byref(stop), 0), "event create")
-        samples, wall_samples = [], []
+        samples = {variant: [] for variant in kernels}
+        wall_samples = {variant: [] for variant in kernels}
         for trial in range(24):
-            check(event_record(start, PTR(0)), "start event")
-            check(launch(kernel, grid, 1, 1, 256, 1, 1, 0, PTR(0), args, None), "launch")
-            check(event_record(stop, PTR(0)), "stop event"); check(event_sync(stop), "event sync")
-            ms = C.c_float(); check(event_elapsed(C.byref(ms), start, stop), "elapsed")
-            if trial >= 3: samples.append(ms.value)
-            t0 = time.perf_counter()
-            check(copy_htod(d_in, host_in, count * 4), "timed upload")
-            check(launch(kernel, grid, 1, 1, 256, 1, 1, 0, PTR(0), args, None), "timed launch")
-            check(copy_dtoh(host_out, d_out, count * 4), "timed readback"); check(sync(), "timed sync")
-            if trial >= 3: wall_samples.append((time.perf_counter() - t0) * 1000)
-        ordered = sorted(samples)
-        wall_ordered = sorted(wall_samples)
-        checksum = hashlib.sha256(memoryview(got).cast("B")).hexdigest()[:16]
-        print(f"linear,{width},{height},correct,{statistics.median(ordered):.4f},{ordered[19]:.4f},{statistics.median(wall_ordered):.3f},{count},{checksum}")
+            # Alternate the order so that clock changes affect both variants.
+            for variant in ("divide", "reciprocal") if trial % 2 == 0 else ("reciprocal", "divide"):
+                kernel = kernels[variant]
+                check(event_record(start, PTR(0)), "start event")
+                check(launch(kernel, grid, 1, 1, 256, 1, 1, 0, PTR(0), args[variant], None), "launch")
+                check(event_record(stop, PTR(0)), "stop event"); check(event_sync(stop), "event sync")
+                ms = C.c_float(); check(event_elapsed(C.byref(ms), start, stop), "elapsed")
+                if trial >= 3: samples[variant].append(ms.value)
+                t0 = time.perf_counter()
+                check(copy_htod(d_in, host_in, count * 4), "timed upload")
+                check(launch(kernel, grid, 1, 1, 256, 1, 1, 0, PTR(0), args[variant], None), "timed launch")
+                check(copy_dtoh(host_out, d_out, count * 4), "timed readback"); check(sync(), "timed sync")
+                if trial >= 3: wall_samples[variant].append((time.perf_counter() - t0) * 1000)
+        for variant in kernels:
+            ordered = sorted(samples[variant])
+            print(f"linear,{width},{height},{variant},correct,{statistics.median(ordered):.4f},{ordered[19]:.4f},{statistics.median(wall_samples[variant]):.3f},{count},{checksums[variant]}")
         for ptr in (d_in, d_pal, d_out): check(mem_free(ptr), "cuMemFree")
 
 if __name__ == "__main__":
