@@ -94,17 +94,23 @@ const max_parallel = 6;
 
 /// Fit a transfer and its range together so all scans agree on valid samples.
 pub fn fitWithTransfer(depth: color.Depth, mask: ?color.Mask, range: Range, transfer: color.Transfer) !Fit {
+    return fitSerial(depth, mask, range, transfer, null);
+}
+
+/// `fitWithTransfer` with one scan less for percentiles. Overwrites `wide`,
+/// which needs no initial value.
+pub fn fitWide(depth: color.Depth, mask: ?color.Mask, range: Range, transfer: color.Transfer, wide: *Fitting.Wide) !Fit {
+    return fitSerial(depth, mask, range, transfer, wide);
+}
+
+fn fitSerial(depth: color.Depth, mask: ?color.Mask, range: Range, transfer: color.Transfer, wide: ?*Fitting.Wide) !Fit {
     var fitting = try Fitting.init(depth, mask, range, transfer);
-    if (fitting.result) |result| return result;
-    fitting.stats = summarize(fitting.samples, 0, depth.height);
-    if (fitting.stats.count == 0) return error.NoValidSamples;
-    var bounds = [2]f32{ fitting.stats.min, fitting.stats.max };
-    if (range == .percentile and fitting.stats.min != fitting.stats.max) {
-        const p = range.percentile;
-        const last: f64 = @floatFromInt(fitting.stats.count - 1);
-        bounds = try selectPairRadix16(fitting.samples, .{ @intFromFloat(p.low * last), @intFromFloat(p.high * last) });
+    fitting.wide = wide;
+    var part: [1]Fitting.Part = undefined;
+    while (fitting.result == null) {
+        fitting.scan(&part[0], 0, depth.height);
+        try fitting.advance(&part);
     }
-    try fitting.finish(bounds);
     return fitting.result.?;
 }
 
@@ -301,7 +307,7 @@ const Selection = struct {
     }
 
     /// Take the first two bytes at once.
-    fn narrowWide(self: *Selection, hist: []const usize) void {
+    fn narrowWide(self: *Selection, hist: *const Fitting.Wide) void {
         for (&self.prefix, &self.residual) |*bits, *rank| {
             for (hist, 0..) |n, bin| {
                 if (rank.* < n) {
@@ -405,25 +411,7 @@ fn countRowsScalar(comptime masked: bool, comptime positive: bool, samples: Samp
     }
 }
 
-fn selectPairRadix16(samples: Samples, ranks: [2]usize) ![2]f32 {
-    // One shared 16-bit table removes a whole image pass. Keep its 256 KiB
-    // wasm32 / 512 KiB 64-bit footprint off caller and worker stacks.
-    const wide_hist = try std.heap.page_allocator.alloc(usize, 65536);
-    defer std.heap.page_allocator.free(wide_hist);
-    @memset(wide_hist, 0);
-    countHigh16(samples, wide_hist);
-
-    var selection = Selection{ .residual = ranks };
-    selection.narrowWide(wide_hist);
-    var hist: Histogram = undefined;
-    while (true) {
-        hist = std.mem.zeroes(Histogram);
-        count(samples, selection, &hist, 0, samples.depth.height);
-        if (selection.narrow(&hist)) return selection.bounds();
-    }
-}
-
-fn countHigh16(samples: Samples, hist: []usize) void {
+fn countHigh16(samples: Samples, hist: *Fitting.Wide) void {
     switch (samples.mask != null) {
         inline else => |masked| switch (samples.positive) {
             inline else => |positive| countHigh16Rows(masked, positive, samples, hist),
@@ -431,7 +419,7 @@ fn countHigh16(samples: Samples, hist: []usize) void {
     }
 }
 
-fn countHigh16Rows(comptime masked: bool, comptime positive: bool, samples: Samples, hist: []usize) void {
+fn countHigh16Rows(comptime masked: bool, comptime positive: bool, samples: Samples, hist: *Fitting.Wide) void {
     const n = std.simd.suggestVectorLength(f32) orelse 1;
     const F = @Vector(n, f32);
     const M = @Vector(n, u8);
@@ -518,13 +506,7 @@ test "fits do not depend on how the rows are divided" {
                 try fitting.advance(&parts);
             }
             try t.expectEqualDeep(expected, fitting.result.?);
-            fitting = try Fitting.init(depth, mask, range, transfer);
-            fitting.wide = wide;
-            while (fitting.result == null) {
-                fitting.scan(&parts[0], 0, height);
-                try fitting.advance(parts[0..1]);
-            }
-            try t.expectEqualDeep(expected, fitting.result.?);
+            try t.expectEqualDeep(expected, try fitWide(depth, mask, range, transfer, wide));
         };
     }
 }

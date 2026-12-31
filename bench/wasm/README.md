@@ -44,7 +44,7 @@ a hundred pixels then fall outside, and the bounds are rarely exact in `f32`.
 | Linear, reversed / masked | Those options; the mask leaves out every fifth pixel |
 | Linear, 1000 from zero | A range far from zero, with bounds that happen to be exact in `f32` |
 | Gamma to Equalized | The other transfer functions |
-| Finding the range | `fitWithTransfer` with percentiles, no coloring |
+| Finding the range | `fitWide` with percentiles, no coloring; `fitWithTransfer` in a baseline without it |
 
 ## Method
 

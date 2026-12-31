@@ -84,9 +84,15 @@ export fn render() i32 {
     return 0;
 }
 
+var wide: [65536]usize = undefined;
+
 /// Find the percentiles again, as an editor does when the depths change.
 export fn fitRange() i32 {
-    const fit = c.fitWithTransfer(depth, mask(), percentiles, transfer) catch return 1;
+    // Baselines may be older than `fitWide`.
+    const fit = (if (@hasDecl(c, "fitWide"))
+        c.fitWide(depth, mask(), percentiles, transfer, &wide)
+    else
+        c.fitWithTransfer(depth, mask(), percentiles, transfer)) catch return 1;
     std.mem.doNotOptimizeAway(fit);
     return 0;
 }

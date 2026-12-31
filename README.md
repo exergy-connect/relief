@@ -470,8 +470,10 @@ while (fitting.result == null) {
 }
 ```
 
-With a single part, set `fitting.wide` to a `color.Fitting.Wide` before the
-first scan: percentiles then need one scan less.
+`color.fitWide(depth, mask, range, transfer, wide)` spares percentiles one scan. It
+needs a `color.Fitting.Wide`, 512 KiB on 64-bit targets, which can be used again.
+With `Fitting` and a single part, set `fitting.wide` to one before the first scan.
+No fit allocates memory.
 
 ## Depth transfers
 

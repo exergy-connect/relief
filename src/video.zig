@@ -57,6 +57,8 @@ pub const Video = struct {
     changed: []bool,
     dirty: []bool,
     factors: []f32,
+    /// Spares each key frame a scan of the depths; only percentiles use it.
+    wide: ?*color.Fitting.Wide,
     mapping: color.Mapping = .{ .near = 0, .far = 1 },
     since_key: u32 = 0,
     started: bool = false,
@@ -75,6 +77,8 @@ pub const Video = struct {
         const dirty = try allocator.alloc(bool, columns * rows);
         errdefer allocator.free(dirty);
         const factors = try allocator.alloc(f32, count);
+        errdefer allocator.free(factors);
+        const wide = if (options.range == .percentile) try allocator.create(color.Fitting.Wide) else null;
         return .{
             .allocator = allocator,
             .width = width,
@@ -88,6 +92,7 @@ pub const Video = struct {
             .changed = changed,
             .dirty = dirty,
             .factors = factors,
+            .wide = wide,
         };
     }
 
@@ -96,6 +101,7 @@ pub const Video = struct {
         self.allocator.free(self.changed);
         self.allocator.free(self.dirty);
         self.allocator.free(self.factors);
+        if (self.wide) |wide| self.allocator.destroy(wide);
         self.* = undefined;
     }
 
@@ -136,7 +142,12 @@ pub const Video = struct {
             try shade.factorsInto(depth, factors, self.light, all);
         }
         if (reason != .none) {
-            const fit = try color.fitWithTransfer(depth, null, self.options.range, self.options.transfer);
+            const range = self.options.range;
+            const transfer = self.options.transfer;
+            const fit = if (self.wide) |wide|
+                try color.fitWide(depth, null, range, transfer, wide)
+            else
+                try color.fitWithTransfer(depth, null, range, transfer);
             self.mapping = fit.mapping;
             if (!every) try self.redraw(depth, null, factors);
             try color.renderInto(depth, null, target, self.mapping, self.palette);

@@ -44,6 +44,21 @@ pub fn build(b: *std.Build) void {
     const unit_tests = b.addTest(.{ .root_module = relief });
     test_step.dependOn(&b.addRunArtifact(unit_tests).step);
 
+    const freestanding = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .freestanding });
+    test_step.dependOn(&b.addObject(.{
+        .name = "freestanding",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("bench/freestanding.zig"),
+            .target = freestanding,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "relief", .module = b.createModule(.{
+                .root_source_file = b.path("src/root.zig"),
+                .target = freestanding,
+                .optimize = optimize,
+            }) }},
+        }),
+    }).step);
+
     // The standalone experiment writes its numeric report to stderr.
     const report = std.Build.Step.Run.create(b, "Run corrugation experiment");
     report.addArtifactArg(b.addTest(.{ .root_module = experiment }));

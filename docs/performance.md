@@ -179,10 +179,16 @@ cover curves of 2 to 257 points at and around every control point, gamma 0.45,
 
 ## Gamma `f32` vectorization follow-up
 
-General gamma now evaluates `log` and `exp` in wider `f32` SIMD vectors. Values
-within 0.01 palette-index units of a lookup boundary are recomputed with the
-scalar reference. The rest of the transfer pipeline and lookup index remain
+Gammas from 0.25 to 32 now evaluate `log` and `exp` in wider `f32` SIMD vectors.
+Values within 0.01 palette-index units of a lookup boundary are recomputed with
+the scalar reference. The rest of the transfer pipeline and lookup index remain
 `f64`.
+
+The `f32` error grows with gamma: it moves an index by at most
+4095 × 2⁻²⁴ × (gamma + 3.5), which is 0.0087 at gamma 32. Below 0.25, positions
+too small for a normal `f32` can still reach a nonzero index. Gammas outside this
+range keep the `f64` vectors. A first version used `f32` for all of them, and at
+gamma 100 a few pixels were one palette entry off.
 
 Four baseline/candidate pairs ran in alternating order on the Intel Core
 i7-10850H, CPUs 0–5 pinned, Zig 0.17.1, ReleaseFast. Each benchmark row is the
@@ -196,7 +202,8 @@ median of 21 samples; values below average the four run medians:
 ReleaseSafe tests compare gamma 2.2 exactly at every palette transition and at
 the adjacent `f32` values, in both normal and reversed output. Existing tests
 also compare gamma 0.45, 2.2 and 4.7 across random values, masks and invalid
-samples.
+samples. Gammas from 0.01 to 1000 are compared at five neighboring `f32` values
+around every transition, over three ranges, and at subnormal positions.
 
 ## Parallel percentile fitting follow-up
 
@@ -247,13 +254,14 @@ scan itself.
 
 ## 16-bit first radix pass
 
-The serial `fitWithTransfer` selector now counts the shared high 16 key bits
-in one pass, then uses the existing 8-bit passes for the remaining bits. This
-replaces two full-image byte passes with one. The shared histogram is heap
-allocated to keep its 256 KiB WASM32 / 512 KiB 64-bit footprint off small
-worker stacks. `Fitting` and `fitParallel` retain their smaller per-part
-histograms. `Fitting` takes the 16-bit pass too when it has a single part and the
-caller sets `wide`.
+`fitWide` counts the shared high 16 key bits in one pass, then uses the existing
+8-bit passes for the remaining bits. This replaces two full-image byte passes
+with one. The caller provides the histogram, `Fitting.Wide`: 256 KiB on WASM32 and
+512 KiB on 64-bit targets, too much for small stacks. `fit`, `fitWithTransfer` and
+`fitParallel` keep their 4 KiB histograms, so no fit allocates memory and all work
+without an operating system. `Fitting` takes the 16-bit pass too when it has a
+single part and the caller sets `wide`. `relief.video` keeps one table for its key
+frames.
 
 Two focused baseline/candidate pairs ran in alternating order on the same
 i7-10850H host. Values are average medians; checksums matched exactly.
@@ -264,6 +272,15 @@ i7-10850H host. Values are average medians; checksums matched exactly.
 | WASM `simd128`, masked | 135.65 ms | 100.57 ms | 1.35× |
 | Native CPU, dense | 48.99 ms | 23.35 ms | 2.10× |
 | Native CPU, masked | 56.38 ms | 30.10 ms | 1.87× |
+
+On 2026-12-31 all variants were compared with upstream at `fc278ff`, taking turns
+in one process: i7-10850H, CPUs 0–5, Zig 0.16.0, ReleaseFast, medians of 21 samples.
+The bounds are the same.
+
+| 1080p percentile fit | `fc278ff` | `fit` | `fitWide` | `fitParallel`, six tasks |
+|---|---:|---:|---:|---:|
+| Dense | 17.70 ms | 11.07 ms | 4.88 ms | 2.58 ms |
+| Masked | 23.75 ms | 12.41 ms | 6.20 ms | 2.80 ms |
 
 ## Vector minimum and maximum on WebAssembly
 
