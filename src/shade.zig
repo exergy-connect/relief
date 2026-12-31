@@ -282,7 +282,10 @@ fn highest(depth: color.Depth, light: Light, p: Prepared, rect: color.Rect) f32 
     const x1 = @min(depth.width, rect.x + rect.width + if (p.dx > 0) rx else 0);
     const y0 = if (p.dy < 0) rect.y -| ry else rect.y;
     const y1 = @min(depth.height, rect.y + rect.height + if (p.dy > 0) ry else 0);
+    // The highest surface has the least depth, or the greatest if scale is negative.
+    const sign: f32 = if (light.scale < 0) -1 else 1;
     const V = @Vector(8, f32);
+    const signs: V = @splat(sign);
     const inf: V = @splat(std.math.inf(f32));
     var lanes = inf;
     var least = std.math.inf(f32);
@@ -293,14 +296,14 @@ fn highest(depth: color.Depth, light: Light, p: Prepared, rect: color.Rect) f32 
             const v: V = r[i..][0..8].*;
             // Nonfinite depths are skipped: NaN fails the test, and an
             // infinity minus itself is NaN.
-            lanes = @min(lanes, @select(f32, v - v == @as(V, @splat(0)), v, inf));
+            lanes = @min(lanes, @select(f32, v - v == @as(V, @splat(0)), v * signs, inf));
         }
         for (r[i..]) |d| {
-            if (std.math.isFinite(d)) least = @min(least, d);
+            if (std.math.isFinite(d)) least = @min(least, d * sign);
         }
     }
     least = @min(least, @reduce(.Min, lanes));
-    return if (std.math.isFinite(least)) -least * light.scale else -std.math.inf(f32);
+    return if (std.math.isFinite(least)) -least * @abs(light.scale) else -std.math.inf(f32);
 }
 
 test "a flat plane facing the camera takes the light's elevation" {
@@ -360,6 +363,48 @@ test "shading any rectangle matches shading the whole frame" {
         }
     }
     try t.expectEqualSlices(u8, std.mem.sliceAsBytes(&whole), std.mem.sliceAsBytes(&parts));
+}
+
+test "factors match the reference at edges, over holes and in every direction" {
+    const t = std.testing;
+    const reference = @import("shade_reference.zig");
+    const stride = 83;
+    const data = try t.allocator.alloc(f32, stride * 70);
+    defer t.allocator.free(data);
+    var out: [80 * 70]f32 = undefined;
+    var expected: [80 * 70]f32 = undefined;
+    var rng = std.Random.DefaultPrng.init(0x5ade);
+    const random = rng.random();
+    for ([_][2]usize{ .{ 80, 70 }, .{ 67, 41 }, .{ 9, 33 }, .{ 8, 8 }, .{ 3, 70 }, .{ 1, 1 } }) |size| {
+        for (0..12) |round| {
+            for (data, 0..) |*d, i| {
+                const x: f32 = @floatFromInt(i % stride);
+                const y: f32 = @floatFromInt(i / stride);
+                d.* = 3 + @sin(x / 9 + y / 14) + 0.1 * random.float(f32);
+                if (random.uintLessThan(u32, 40) == 0) d.* -= 1.5;
+                // Every third round has holes and values that overflow.
+                if (round % 3 == 2 and random.uintLessThan(u32, 25) == 0) {
+                    d.* = ([_]f32{ std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32), 3e38, -3e38 })[random.uintLessThan(usize, 5)];
+                }
+            }
+            const light = Light{
+                .azimuth = @as(f32, @floatFromInt(round)) * 45 + if (round >= 8) @as(f32, 17) else 0,
+                .elevation = ([_]f32{ 35, 8, 70, 90 })[round % 4],
+                .scale = ([_]f32{ 20, 1, -20, 0 })[(round / 3) % 4],
+                .reach = ([_]u16{ 64, 7, 200 })[round % 3],
+                .shadows = round != 10,
+            };
+            const depth = color.Depth{ .data = data, .width = size[0], .height = size[1], .stride = stride };
+            const count = size[0] * size[1];
+            const factors = Factors{ .data = &out, .width = size[0], .height = size[1], .stride = size[0] };
+            try factorsInto(depth, factors, light, .{ .x = 0, .y = 0, .width = size[0], .height = size[1] });
+            try reference.factors(depth, light, expected[0..count]);
+            // NaN is a possible brightness of overflowing depths, whatever its bits.
+            for (out[0..count], expected[0..count]) |actual, want| {
+                if (std.math.isNan(want)) try t.expect(std.math.isNan(actual)) else try t.expectEqual(want, actual);
+            }
+        }
+    }
 }
 
 test "stored factors shade like apply under any mapping" {
